@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 
 const PORT = Number(process.env.PORT) || 8787;
-const MAX_ROOM = Math.min(Number(process.env.MAX_ROOM) || 8, 12);
+const MAX_ROOM = Math.min(Number(process.env.MAX_ROOM) || 13, 16);
 const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 500;
 const MAX_CONNS = Number(process.env.MAX_CONNS) || 2000;
 const GRACE_MS = Number(process.env.GRACE_MS) || 6000; // tempo para reconectar sem derrubar a chamada
@@ -291,7 +291,7 @@ class Conn {
   }
 
   fail(code) {
-    this.send({ t: 'error', code });
+    this.send({ t: 'error', code, max: MAX_ROOM });
     this.leaving = true;
     this.socket.write(frame(8, Buffer.alloc(0)));
     this.socket.end();

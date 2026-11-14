@@ -101,13 +101,14 @@ async function serverTests() {
   const dt = Date.now() - t0;
   check(pl2 && dt >= 2500 && dt < 5000, `queda sem volta é avisada após o prazo (${dt} ms)`);
 
-  // sala cheia (8)
+  // sala cheia (13)
   const fillers = [];
-  for (let i = 0; i < 7; i++) { const f = await raw('sala-cheia', 'P' + i); await f.next((m) => m.t === 'welcome'); fillers.push(f); }
-  const eighth = await raw('sala-cheia', 'Oitavo'); await eighth.next((m) => m.t === 'welcome');
-  const ninth = await raw('sala-cheia', 'Nono');
-  const er = await ninth.next((m) => m.t === 'error');
-  check(er.code === 'sala-cheia', 'a 9ª pessoa é recusada com “sala-cheia”');
+  for (let i = 0; i < 12; i++) { const f = await raw('sala-cheia', 'P' + i); await f.next((m) => m.t === 'welcome'); fillers.push(f); }
+  const last = await raw('sala-cheia', 'Treze'); const lw = await last.next((m) => m.t === 'welcome');
+  check(lw && lw.max === 13 && lw.peers.length === 12, 'a 13ª pessoa entra (o servidor avisa o máximo de 13)');
+  const over = await raw('sala-cheia', 'Catorze');
+  const er = await over.next((m) => m.t === 'error');
+  check(er.code === 'sala-cheia', 'a 14ª pessoa é recusada com “sala-cheia”');
 
   // código inválido
   const bad = await raw('x', 'Zé');
@@ -128,7 +129,7 @@ async function serverTests() {
   const ping = await fetch(`${BASE}/health`).then((r) => r.text());
   check(ping === 'ok' && !junk.closed, 'mensagens inválidas são ignoradas e o servidor continua de pé');
 
-  for (const x of [a, ...fillers, eighth, junk]) try { x.ws.close(); } catch { /* ok */ }
+  for (const x of [a, ...fillers, last, over, junk]) try { x.ws.close(); } catch { /* ok */ }
 }
 
 
@@ -283,10 +284,11 @@ async function toggleShare(p) {
 // Sem 'manual', o amigo assiste sozinho (preferência "assistir automaticamente"); com 'manual', só ao clicar em "Assistir".
 const seedAuto = () => () => { try { const k = 'resenha.prefs'; const v = JSON.parse(localStorage.getItem(k) || '{}'); if (v.autoWatch === undefined) { v.autoWatch = true; localStorage.setItem(k, JSON.stringify(v)); } } catch { /* ok */ } };
 
-async function openPeer(browser, name, code, manual = false, extra = null) {
+async function openPeer(browser, name, code, manual = false, extra = null, init = null) {
   const ctx = await browser.newContext({ permissions: ['camera', 'microphone', 'clipboard-read', 'clipboard-write'], viewport: { width: 1100, height: 700 } });
   await ctx.addInitScript(stubScreen);
   if (!manual) await ctx.addInitScript(seedAuto());
+  if (init) await ctx.addInitScript(init);
   if (extra) await ctx.addInitScript((e) => { try { const k = 'resenha.prefs'; const v = JSON.parse(localStorage.getItem(k) || '{}'); localStorage.setItem(k, JSON.stringify({ ...v, ...e })); } catch { /* ok */ } }, extra);
   const page = await ctx.newPage();
   const errors = [];
@@ -509,7 +511,7 @@ async function browserTests() {
   // sala cheia pelo navegador
   const extra = [];
   const fcode = 'cheia-' + Math.floor(Math.random() * 9000 + 1000);
-  for (let i = 0; i < 8; i++) { const w = await raw(fcode, 'F' + i); await w.next((m) => m.t === 'welcome'); extra.push(w); }
+  for (let i = 0; i < 13; i++) { const w = await raw(fcode, 'F' + i); await w.next((m) => m.t === 'welcome'); extra.push(w); }
   const D = await browser.newContext({ permissions: ['camera', 'microphone'] }).then((c) => c.newPage());
   await D.goto(BASE + '/'); await D.fill('#name', 'Dani'); await D.fill('#code', fcode); await D.click('#joinBtn');
   check(await until(D, () => !document.getElementById('lobby').hidden && /cheia/.test(document.getElementById('lobbyErr').textContent), null, 6000), 'sala cheia: a interface volta à entrada com aviso claro');
@@ -880,6 +882,182 @@ async function codecTests() {
   } finally { await browser.close(); }
 }
 
+
+/* ------------------------------------------------ ocultar quem só fala, virar câmera, efeitos sonoros */
+function facingStub() {
+  // Celular de mentira: a câmera "user" é a 1ª e a "environment" é a 2ª; reporta o facingMode como um celular reportaria.
+  window.__facing = 'user';
+  const md = navigator.mediaDevices, orig = md.getUserMedia.bind(md);
+  md.getUserMedia = async (c) => {
+    if (c && c.video) {
+      if (window.__block) throw new DOMException('bloqueado', 'NotReadableError');
+      const v = typeof c.video === 'object' ? { ...c.video } : {};
+      const want = v.facingMode && v.facingMode.exact; delete v.facingMode;
+      if (want) {
+        const cams = (await md.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+        const pick = cams[0]; if (!pick || cams.length < 2) throw new DOMException('x', 'OverconstrainedError'); // 2 "câmeras" no celular de mentira, mesmo dispositivo de teste
+        v.deviceId = { exact: pick.deviceId }; window.__facing = want;
+      }
+      const s = await orig({ ...c, video: v });
+      const t = s.getVideoTracks()[0]; const gs = t.getSettings.bind(t); const f = window.__facing;
+      t.getSettings = () => ({ ...gs(), facingMode: f });
+      return s;
+    }
+    return orig(c);
+  };
+}
+
+async function featTests() {
+  console.log('\n== Novidades: efeitos sonoros, ocultar quem só fala, virar câmera ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream=device-count=2', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
+  try {
+    const code = 'nov-' + Math.floor(Math.random() * 90000);
+    const A = await openPeer(browser, 'Ana', code), B = await openPeer(browser, 'Bruno', code), C = await openPeer(browser, 'Carla', code);
+    for (const p of [A, B, C]) await p.page.waitForFunction(() => window.__resenha.S.peers.size === 2, null, { timeout: 15000 });
+    const log = (p) => p.page.evaluate(() => [...window.__resenha.S.sfxLog]);
+
+    // ---- efeitos sonoros
+    let l = await log(A);
+    check(l[0] === 'me_join' && l.filter((x) => x === 'join').length >= 1, 'som de entrada seu e de quem chega depois', l.join());
+    await A.page.click('#bMic'); await sleep(300); await A.page.click('#bMic'); await sleep(300);
+    l = await log(A); check(l.includes('mute') && l.includes('unmute'), 'som ao silenciar e ao reativar o microfone', l.join());
+    await B.page.click('#bChat'); await B.page.fill('#chatInput', 'oi'); await B.page.press('#chatInput', 'Enter');
+    check(await until(A.page, () => window.__resenha.S.sfxLog.includes('msg'), null, 4000), 'som quando chega mensagem de outra pessoa');
+    await toggleShare(C.page);
+    check(await until(A.page, () => window.__resenha.S.sfxLog.includes('share'), null, 5000), 'som quando alguém começa a transmitir');
+    await toggleShare(C.page);
+    check(await until(A.page, () => window.__resenha.S.sfxLog.includes('unshare'), null, 5000), 'som quando a transmissão termina');
+    // desligar os sons de verdade silencia
+    await A.page.click('#bSet'); await A.page.waitForFunction(() => document.getElementById('settings').open); await A.page.uncheck('#chkSfx'); await A.page.evaluate(() => document.getElementById('settings').close());
+    const n0 = (await log(A)).length;
+    await B.page.fill('#chatInput', 'outra'); await B.page.press('#chatInput', 'Enter'); await sleep(800);
+    check((await log(A)).length === n0, 'com “Efeitos sonoros” desligado, nenhum som é tocado');
+    check(await A.page.evaluate(() => JSON.parse(localStorage.getItem('resenha.prefs')).sfx === false), 'a escolha dos sons fica salva');
+    await A.page.click('#bSet'); await A.page.waitForFunction(() => document.getElementById('settings').open); await A.page.check('#chkSfx'); await A.page.evaluate(() => document.getElementById('settings').close());
+
+    // ---- ocultar quem está só no microfone
+    const vis = (p, sel) => p.page.evaluate((s2) => [...document.querySelectorAll(s2)].filter((e) => getComputedStyle(e).display !== 'none').length, sel);
+    check(await vis(A, '.tile.cam') === 3, 'por padrão todos aparecem (3 blocos)');
+    await A.page.click('#bIdle');
+    check(await until(A.page, () => document.querySelectorAll('.tile.idle-hidden').length === 3, null, 3000), 'o botão oculta quem não tem câmera nem tela (3 blocos)');
+    check(await A.page.evaluate(() => !document.getElementById('voiceBar').hidden && [...document.querySelectorAll('#voiceBar .pill')].map((e) => e.textContent).sort().join() === 'Ana (você),Bruno,Carla'), 'uma faixa lista quem está só no microfone');
+    check(await A.page.evaluate(() => document.getElementById('bIdle').dataset.badge === '3' && document.getElementById('bIdle').getAttribute('aria-pressed') === 'true'), 'o botão mostra quantos estão ocultos');
+    check(await A.page.evaluate(() => !document.getElementById('empty').hidden && /Ninguém está com câmera/.test(document.getElementById('empty').textContent)), 'sem ninguém visível, o app explica');
+    check((await growing(A.page, B.id, 0, 1500)).ok, 'o áudio de quem está oculto continua chegando');
+    check(await A.page.evaluate((id) => { const v = window.__resenha.tiles.get(id).video; return !!v.srcObject && !v.paused; }, B.id), 'o som dos ocultos continua tocando');
+    await shot(A.page, '8a-so-voz');
+    await B.page.click('#bCam');
+    check(await until(A.page, (id) => !window.__resenha.tiles.get(id).el.classList.contains('idle-hidden') && window.__resenha.S.peers.get(id).state.cam, B.id, 6000), 'quem liga a câmera volta a aparecer');
+    check(await A.page.evaluate(() => [...document.querySelectorAll('#voiceBar .pill')].map((e) => e.textContent).sort().join() === 'Ana (você),Carla' && document.getElementById('bIdle').dataset.badge === '2'), 'a faixa e o contador se atualizam (sai o Bruno)');
+    await toggleShare(C.page);
+    check(await until(A.page, (id) => !window.__resenha.tiles.get(id).el.classList.contains('idle-hidden'), C.id, 6000), 'quem transmite tela também fica à vista');
+    await toggleShare(C.page);
+    await A.page.click('#bIdle');
+    check(await until(A.page, () => document.querySelectorAll('.tile.idle-hidden').length === 0 && document.getElementById('voiceBar').hidden, null, 3000), 'desligar o botão mostra todo mundo de novo');
+    check(await A.page.evaluate(() => JSON.parse(localStorage.getItem('resenha.prefs')).hideIdle === false), 'a escolha de ocultar fica salva');
+    await A.page.click('#bIdle'); await A.page.click('#bIdle');
+
+    // ---- virar a câmera (2 webcams de teste, sem facingMode: alterna pelo dispositivo)
+    check(await until(B.page, () => !document.getElementById('bFlip').hidden, null, 4000), 'com 2 câmeras, o botão de virar aparece ao ligar a câmera');
+    check(await A.page.evaluate(() => document.getElementById('bFlip').hidden), 'sem a câmera ligada, o botão de virar não aparece');
+    { const g0 = await growing(A.page, B.id, 1, 2500); check(g0.ok, 'antes de virar, o vídeo da câmera de Bruno chega aos amigos', JSON.stringify(g0)); }
+    const dev0 = await B.page.evaluate(() => window.__resenha.L.cam.getSettings().deviceId);
+    await B.page.click('#bFlip');
+    check(await until(B.page, (d) => window.__resenha.L.cam && window.__resenha.L.cam.getSettings().deviceId !== d && window.__resenha.L.cam.readyState === 'live', dev0, 6000), 'virar troca para a outra câmera');
+    check(await B.page.evaluate(() => [...window.__resenha.S.peers.values()].every((p) => p.pc.getTransceivers()[1].sender.track === window.__resenha.L.cam)), 'a nova câmera já está sendo enviada a todos (sem renegociar)');
+    // (a 2ª câmera de teste do Chromium não entrega quadros ao codificador, mesmo fora do app; por isso aqui só se confere a troca da faixa)
+    await B.page.click('#bFlip');
+    check(await until(B.page, (d) => window.__resenha.L.cam && window.__resenha.L.cam.getSettings().deviceId === d && window.__resenha.L.cam.readyState === 'live', dev0, 6000), 'virar de novo volta para a primeira câmera');
+    check((await growing(A.page, B.id, 1, 2500)).ok, 'de volta à primeira câmera, os amigos recebem o vídeo');
+    await B.page.click('#bCam');
+    check(await until(B.page, () => document.getElementById('bFlip').hidden, null, 3000), 'com a câmera desligada, o botão some');
+
+    // ---- virar a câmera de um "celular" (frontal <-> traseira)
+    const D = await openPeer(browser, 'Davi', code, false, null, facingStub);
+    await D.page.waitForFunction(() => window.__resenha.S.peers.size === 3, null, { timeout: 15000 });
+    await D.page.click('#bCam');
+    check(await until(D.page, () => window.__resenha.L.cam && !document.getElementById('bFlip').hidden, null, 6000), 'celular: câmera ligada e botão de virar visível');
+    check(await D.page.evaluate(() => window.__resenha.L.cam.getSettings().facingMode === 'user'), 'celular: começa na câmera frontal');
+    await D.page.click('#bFlip');
+    check(await until(D.page, () => window.__resenha.L.cam && window.__resenha.L.cam.getSettings().facingMode === 'environment', null, 6000), 'celular: vira para a câmera traseira');
+    check((await growing(A.page, D.id, 1, 1500)).ok, 'celular: os amigos recebem a câmera traseira');
+    await D.page.click('#bFlip');
+    check(await until(D.page, () => window.__resenha.L.cam && window.__resenha.L.cam.getSettings().facingMode === 'user', null, 6000), 'celular: vira de volta para a frontal');
+    // se a troca falhar, a câmera não fica num estado quebrado
+    await D.page.evaluate(() => { window.__block = true; });
+    await D.page.click('#bFlip');
+    check(await until(D.page, () => !window.__resenha.L.cam && document.getElementById('bFlip').hidden && !window.__resenha.S.flipping, null, 6000), 'se a câmera não abrir, o app fica com a câmera desligada e sem travar o botão');
+    check(await until(A.page, (id) => window.__resenha.S.peers.get(id).state.cam === false, D.id, 4000), 'os amigos são avisados que a câmera desligou');
+    await D.page.evaluate(() => { window.__block = false; });
+    await D.page.click('#bCam');
+    check(await until(D.page, () => !!window.__resenha.L.cam, null, 6000), 'depois, ligar a câmera funciona normalmente');
+
+    // ---- sair
+    await C.page.click('#bLeave');
+    check(await until(A.page, () => window.__resenha.S.sfxLog.includes('leave'), null, 4000), 'som quando alguém sai da sala');
+    check(await C.page.evaluate(() => window.__resenha.S.sfxLog.includes('me_leave')), 'som ao sair da sala');
+    for (const p of [A, B, C, D]) check(p.errors.length === 0, `${p.name}: sem erros no console`, p.errors.slice(0, 3).join(' | '));
+    await shot(A.page, '8-ocultar');
+  } finally { await browser.close(); }
+}
+
+
+/* ------------------------------------------------ sala cheia: 13 pessoas */
+// Esta máquina de testes tem 2 núcleos: 13 navegadores completos (156 ligações) não cabem nela (a carga passa de 50).
+// Por isso: 7 navegadores de verdade ligados entre si + 6 membros simulados só para ocupar vagas (a interface vê 13 pessoas).
+async function bigRoomTests() {
+  console.log('\n== Sala com 13 pessoas (7 navegadores reais + 6 membros simulados) ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
+  const sims = [];
+  try {
+    const code = 'treze-' + Math.floor(Math.random() * 90000);
+    const people = [];
+    for (let i = 0; i < 7; i++) {
+      const p = await openPeer(browser, 'P' + (i + 1), code);
+      await p.page.setViewportSize({ width: 800, height: 500 });
+      people.push(p);
+    }
+    const ok = await Promise.all(people.map((p) => until(p.page, () => { const ps = [...window.__resenha.S.peers.values()]; return ps.length === 6 && ps.every((q) => q.pc && q.pc.connectionState === 'connected'); }, null, 60000)));
+    check(ok.every(Boolean), '7 navegadores reais ficam ligados entre si (42 ligações)');
+    for (let i = 0; i < 6; i++) { const w = await raw(code, 'Sim' + (i + 1)); await w.next((m) => m.t === 'welcome'); sims.push(w); }
+    const first = people[0], last = people[6];
+    check(await until(first.page, () => window.__resenha.S.peers.size === 12, null, 8000), 'a interface vê 12 amigos (13 pessoas na sala)');
+    check(await first.page.evaluate(() => document.getElementById('count').textContent === '13 pessoas'), 'o contador mostra “13 pessoas”');
+    check(await first.page.evaluate(() => window.__resenha.tiles.size === 13), 'a grade mostra 13 blocos');
+    const geo = await first.page.evaluate(() => [...window.__resenha.tiles.values()].map((t) => t.el.getBoundingClientRect()).map((r) => ({ x: r.x, y: r.y, w: r.width, h: r.height })));
+    const overlap = geo.some((a, i) => geo.some((b, j) => j > i && a.x < b.x + b.w - 1 && b.x < a.x + a.w - 1 && a.y < b.y + b.h - 1 && b.y < a.y + a.h - 1));
+    check(!overlap && geo.every((g) => g.w > 60 && g.h > 30), 'os 13 blocos cabem sem se sobrepor (e com tamanho útil)', JSON.stringify(geo[0]));
+    check((await growing(first.page, last.id, 0, 1500)).ok && (await growing(last.page, first.id, 0, 1500)).ok, 'a voz da 1ª chega à 7ª e a da 7ª chega à 1ª, com 13 na sala');
+
+    // com 12 amigos na sala a câmera se adapta (mesmo regra para quem tem ligação)
+    await first.page.click('#bCam');
+    await until(first.page, () => !!window.__resenha.L.cam, null, 8000);
+    await sleep(1500);
+    const enc = await first.page.evaluate(() => [...window.__resenha.S.peers.values()].filter((p) => p.pc).map((p) => p.pc.getTransceivers()[1].sender.getParameters().encodings[0]).map((e) => ({ br: e.maxBitrate, fps: e.maxFramerate, sc: e.scaleResolutionDownBy })));
+    check(enc.length >= 6 && enc.every((e) => e.fps === 20 && e.br === 416000), 'com 12 amigos a câmera cai para 20 quadros e ~416 kbps por ligação', JSON.stringify(enc[0]));
+    check((await growing(last.page, first.id, 1, 2000)).ok, 'o vídeo da câmera chega a outra pessoa da sala');
+    await first.page.evaluate(() => { const s = document.getElementById('selCamQ'); s.value = 'normal'; s.dispatchEvent(new Event('change')); });
+    await sleep(2500);
+    const enc2 = await first.page.evaluate(() => [...window.__resenha.S.peers.values()].filter((p) => p.pc).map((p) => p.pc.getTransceivers()[1].sender.getParameters().encodings[0].scaleResolutionDownBy));
+    check(enc2.length >= 6 && enc2.every((v) => v >= 1.5 && v <= 2.2), 'em qualidade “normal” a resolução é reduzida para caber (≈1,8×)', JSON.stringify(enc2.slice(0, 2)));
+    await first.page.evaluate(() => { const s = document.getElementById('selCamQ'); s.value = 'leve'; s.dispatchEvent(new Event('change')); });
+
+    // a 14ª é recusada com aviso claro
+    const ex = await browser.newContext({ permissions: ['camera', 'microphone'] }).then((c) => c.newPage());
+    await ex.goto(BASE + '/'); await ex.fill('#name', 'Catorze'); await ex.fill('#code', code); await ex.click('#joinBtn');
+    check(await until(ex, () => !document.getElementById('lobby').hidden && /cheia.*13/.test(document.getElementById('lobbyErr').textContent), null, 8000), 'a 14ª pessoa vê “sala cheia (máximo de 13)”');
+
+    // alguém sai: a vaga é liberada
+    await people[5].page.click('#bLeave');
+    check(await until(first.page, () => window.__resenha.S.peers.size === 11, null, 8000), 'quando alguém sai, os outros veem 11 amigos');
+    for (const p of people) check(p.errors.length === 0, `${p.name}: sem erros no console`, p.errors.slice(0, 2).join(' | '));
+  } finally { sims.forEach((w) => { try { w.ws.close(); } catch { /* ok */ } }); await browser.close(); }
+}
+
 /* ------------------------------------------- rede que bloqueia a ligação direta */
 async function blockedTests() {
   console.log('\n== Rede sem ligação direta (simulada) ==');
@@ -915,6 +1093,8 @@ async function blockedTests() {
     if (!only || only === 'blocked') await blockedTests();
     if (!only || only === 'watch') await watchTests();
     if (!only || only === 'codec') await codecTests();
+    if (!only || only === 'feat') await featTests();
+    if (!only || only === 'big') await bigRoomTests();
     if (!only || only === 'update') await updateTests();
     if (!only || only === 'limit') { await limitServerTests(); await limitBrowserTests(); }
   } catch (e) {

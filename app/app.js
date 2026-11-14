@@ -17,7 +17,7 @@
     set(k, v) { try { localStorage.setItem('resenha.' + k, JSON.stringify(v)); } catch { /* sem armazenamento */ } },
   };
   const prefs = Object.assign(
-    { name: '', server: '', mic: '', cam: '', spk: '', camQ: 'leve', scrQ: 'equilibrado', eco: true, preview: false, stats: false, autoWatch: false, shareType: 'window', scrCodec: 'auto' },
+    { name: '', server: '', mic: '', cam: '', spk: '', camQ: 'leve', scrQ: 'equilibrado', eco: true, preview: false, stats: false, autoWatch: false, shareType: 'window', scrCodec: 'auto', hideIdle: false, sfx: true },
     store.get('prefs', {})
   );
   const savePrefs = () => store.set('prefs', prefs);
@@ -26,7 +26,7 @@
     const q = new URLSearchParams(location.search).get('p');
     if (q) {
       const carry = JSON.parse(decodeURIComponent(escape(atob(q))));
-      if (!store.get('prefs', null)) for (const k of ['name', 'camQ', 'scrQ', 'eco', 'preview', 'stats', 'autoWatch', 'shareType', 'scrCodec']) if (carry[k] !== undefined && typeof carry[k] === typeof prefs[k]) prefs[k] = carry[k];
+      if (!store.get('prefs', null)) for (const k of ['name', 'camQ', 'scrQ', 'eco', 'preview', 'stats', 'autoWatch', 'shareType', 'scrCodec', 'hideIdle', 'sfx']) if (carry[k] !== undefined && typeof carry[k] === typeof prefs[k]) prefs[k] = carry[k];
       savePrefs();
       history.replaceState(null, '', location.pathname + location.hash);
     }
@@ -47,7 +47,7 @@
 
   /* ------------------------------------------------------------------ estado */
   const S = {
-    ws: null, id: null, name: '', room: '', max: 8,
+    ws: null, id: null, name: '', room: '', max: 13,
     ice: [{ urls: ['stun:stun.l.google.com:19302'] }],
     peers: new Map(), leaving: false, welcomed: false, retry: 0, retryTimer: 0,
     focus: null, unread: 0, chatOpen: false, maxScreens: 0, build: '', staleWarned: false,
@@ -57,7 +57,7 @@
   const el = {};
   for (const id of ['lobby', 'room', 'joinForm', 'name', 'code', 'server', 'adv', 'lobbyErr', 'joinBtn', 'createBtn',
     'stage', 'empty', 'roomCode', 'count', 'net', 'live', 'copyInvite', 'chat', 'msgs', 'chatForm', 'chatInput',
-    'bMic', 'bCam', 'bScr', 'bChat', 'bSet', 'bLeave', 'settings', 'selMic', 'selCam', 'selSpk', 'spkRow',
+    'bMic', 'bCam', 'bFlip', 'bIdle', 'voiceBar', 'chkSfx', 'bScr', 'bChat', 'bSet', 'bLeave', 'settings', 'selMic', 'selCam', 'selSpk', 'spkRow',
     'selCamQ', 'selScrQ', 'verInfo', 'shareDlg', 'shareHint', 'selShareType', 'selShareQ', 'btnShareGo', 'btnShareCancel', 'chkAuto', 'selScrCodec', 'chkEco', 'chkPreview', 'chkStats', 'btnDiag', 'toast']) el[id] = document.getElementById(id);
 
   /* ------------------------------------------------------------------- utils */
@@ -141,19 +141,23 @@
           toast('Saiu uma versão nova da Resenha. Quando terminar a chamada, feche e abra o app (ou aperte F5 no navegador) para atualizar.', 12000);
         }
         S.hasTurn = S.ice.some((s) => [].concat(s.urls || []).some((u) => /^turns?:/i.test(u)));
+        const firstWelcome = !S.welcomed;
         S.welcomed = true; S.retry = 0; setNet('ok');
+        if (firstWelcome) sfx('me_join');
         const present = new Set(m.peers.map((p) => p.id));
         for (const id of [...S.peers.keys()]) if (!present.has(id)) removePeer(id);
+        let nth = 0;
         for (const p of m.peers) {
           const known = S.peers.has(p.id);
           const peer = addPeer(p);
-          if (!known || !peer.pc) peer.q = peer.q.then(() => offerTo(peer)).catch(warn);
+          // Em sala cheia são até 12 ligações de uma vez: escalona para não travar o PC (nem o servidor TURN) na entrada.
+          if (!known || !peer.pc) { const wait = nth++ * 90; peer.q = peer.q.then(() => (wait ? new Promise((r) => setTimeout(r, wait)) : null)).then(() => offerTo(peer)).catch(warn); }
         }
         sendState(); syncTiles();
         break;
       }
-      case 'peer-join': addPeer(m); syncTiles(); tuneAll(); break;
-      case 'peer-leave': removePeer(m.id); break;
+      case 'peer-join': addPeer(m); sfx('join'); syncTiles(); tuneAll(); break;
+      case 'peer-leave': if (S.peers.has(m.id)) sfx('leave'); removePeer(m.id); break;
       case 'signal': {
         const peer = S.peers.get(m.from) || addPeer({ id: m.from, name: 'Amigo' });
         peer.q = peer.q.then(() => handleSignal(peer, m.data)).catch(warn);
@@ -166,8 +170,9 @@
       }
       case 'state': {
         const p = S.peers.get(m.id); if (!p) break;
-        if (m.state.screen && !p.state.screen) { p.screenSince = Date.now(); S.focus = null; }
+        if (m.state.screen && !p.state.screen) { p.screenSince = Date.now(); S.focus = null; sfx('share'); }
         const ended = p.state.screen && !m.state.screen;
+        if (ended) sfx('unshare');
         p.state = m.state;
         if (ended) p.watching = false;
         else if (p.state.screen && prefs.autoWatch && !p.watching) setWatching(p, true);
@@ -176,6 +181,7 @@
       }
       case 'chat': onChat(m); break;
       case 'error': {
+        if (m.max) S.max = m.max;
         const text = { 'sala-cheia': `A sala está cheia (máximo de ${S.max} pessoas).`, 'codigo-invalido': 'Esse código de sala não é válido.', 'servidor-cheio': 'O servidor está lotado agora. Tente de novo em instantes.' }[m.code] || 'Não foi possível entrar na sala.';
         leave(text);
         break;
@@ -358,7 +364,11 @@
       } catch { /* ainda negociando */ }
     };
     set(ROLE_MIC, (e) => { e.maxBitrate = 40000; });
-    set(ROLE_CAM, (e) => { e.maxBitrate = camMax; e.maxFramerate = camQ.fps; e.active = peer.rxVideo; });
+    // Sala grande: cada pessoa manda a câmera para todas as outras. Reduz quadros e resolução para caber no upload.
+    const camFps = n >= 9 ? Math.min(camQ.fps, 20) : n >= 6 ? Math.min(camQ.fps, 24) : camQ.fps;
+    const camScaleRaw = Math.sqrt((camQ.w * camQ.h) / Math.max(1, camMax / (0.07 * camFps)));
+    const camScale = camScaleRaw < 1.1 ? 1 : Math.round(camScaleRaw * 100) / 100;
+    set(ROLE_CAM, (e) => { e.maxBitrate = camMax; e.maxFramerate = camFps; e.scaleResolutionDownBy = camScale; e.active = peer.rxVideo; });
     // A tela só sai para quem clicou em "Assistir". O som dela continua mesmo com a janela do amigo minimizada.
     set(ROLE_SCR, (e) => { e.maxBitrate = scrMax; e.maxFramerate = scrQ.fps; e.active = peer.rxVideo && peer.wantsScreen; });
     set(ROLE_SCRA, (e) => { e.maxBitrate = 128000; e.active = peer.wantsScreen; });
@@ -388,7 +398,7 @@
 
   async function toggleMic() {
     if (!L.mic) { await initMic(); if (L.mic) await pushTrack(ROLE_MIC, L.mic); }
-    else { L.micOn = !L.micOn; L.mic.enabled = L.micOn; }
+    else { L.micOn = !L.micOn; L.mic.enabled = L.micOn; sfx(L.micOn ? 'unmute' : 'mute'); }
     sendState(); renderControls(); syncTiles();
   }
 
@@ -407,6 +417,47 @@
       }
     } else if (L.cam) { L.cam.stop(); L.cam = null; }
     await pushTrack(ROLE_CAM, L.cam);
+    if (L.cam) refreshCamCount();
+    tuneAll(); sendState(); syncTiles(); renderControls();
+  }
+
+  /* Virar a câmera: celular (frontal <-> traseira) ou outra webcam do PC. Troca a faixa sem renegociar a ligação. */
+  async function listCams() {
+    try { return (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput' && d.deviceId); } catch { return []; }
+  }
+  async function refreshCamCount() { S.camCount = (await listCams()).length; renderControls(); }
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener('devicechange', () => { if (L.cam) refreshCamCount(); });
+
+  async function flipCam() {
+    if (!L.cam || S.flipping) return;
+    S.flipping = true; el.bFlip.disabled = true;
+    const old = L.cam; let st = {};
+    try { st = old.getSettings(); } catch { /* ok */ }
+    const q = CAM_Q[prefs.camQ] || CAM_Q.leve;
+    const base = { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps, max: q.fps } };
+    const tries = [];
+    if (st.facingMode === 'user' || st.facingMode === 'environment') tries.push({ facingMode: { exact: st.facingMode === 'user' ? 'environment' : 'user' } });
+    const cams = await listCams();
+    if (cams.length > 1) {
+      const i = cams.findIndex((d) => d.deviceId === st.deviceId);
+      const next = cams[(i + 1) % cams.length];
+      if (next && next.deviceId !== st.deviceId) tries.push({ deviceId: { exact: next.deviceId } });
+    }
+    old.stop(); // muitos celulares não abrem duas câmeras ao mesmo tempo
+    let nt = null;
+    for (const c of tries) {
+      try { nt = (await navigator.mediaDevices.getUserMedia({ video: { ...base, ...c } })).getVideoTracks()[0]; break; } catch { /* tenta a próxima forma */ }
+    }
+    if (!nt) {
+      try {
+        nt = (await navigator.mediaDevices.getUserMedia({ video: { ...base, ...(st.deviceId ? { deviceId: { exact: st.deviceId } } : {}) } })).getVideoTracks()[0];
+        toast('Não consegui virar a câmera.');
+      } catch (e) { toast(mediaMsg(e, 'a câmera')); }
+    }
+    L.cam = nt;
+    if (nt && 'contentHint' in nt) nt.contentHint = 'motion';
+    await pushTrack(ROLE_CAM, nt);
+    S.flipping = false; el.bFlip.disabled = false;
     tuneAll(); sendState(); syncTiles(); renderControls();
   }
 
@@ -519,11 +570,50 @@
     sendState(); syncTiles(); renderControls();
   }
 
+  /* --------------------------------------------------------------- efeitos sonoros
+     Sons curtos gerados na hora (sem arquivos, sem memória extra). [frequência Hz, início s, duração s] */
+  const SFX = {
+    me_join: [[523, 0, .07], [659, .07, .07], [784, .14, .13]],
+    me_leave: [[784, 0, .07], [659, .07, .07], [523, .14, .13]],
+    join: [[587, 0, .08], [880, .08, .13]],
+    leave: [[587, 0, .08], [392, .08, .13]],
+    mute: [[330, 0, .1]],
+    unmute: [[523, 0, .1]],
+    share: [[523, 0, .07], [659, .07, .07], [784, .14, .15]],
+    unshare: [[784, 0, .07], [523, .07, .13]],
+    msg: [[988, 0, .05], [1319, .05, .08]],
+  };
+  const sfxLast = {};
+  S.sfxLog = [];
+  function sfx(name) {
+    if (!prefs.sfx || !SFX[name]) return;
+    const now = performance.now();
+    if (now - (sfxLast[name] || -1e9) < 250) return;       // várias entradas de uma vez viram um som só
+    sfxLast[name] = now;
+    S.sfxLog.push(name); if (S.sfxLog.length > 30) S.sfxLog.shift();
+    const ctx = audioCtx(); if (!ctx) return;
+    try {
+      const t0 = ctx.currentTime + 0.01;
+      for (const [f, at, d] of SFX[name]) {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = 'sine'; o.frequency.value = f;
+        g.gain.setValueAtTime(0.0001, t0 + at);
+        g.gain.exponentialRampToValueAtTime(0.16, t0 + at + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + at + d);
+        o.connect(g); g.connect(ctx.destination);
+        o.start(t0 + at); o.stop(t0 + at + d + 0.03);
+      }
+    } catch { /* sem som */ }
+  }
+
   /* ----------------------------------------------------------------- medidor de voz */
   let actx = null;
   const meters = new Map();
   function audioCtx() {
-    if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'playback' }); } catch { return null; } }
+    if (!actx) {
+      try { actx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'playback' }); } catch { return null; }
+      if (prefs.spk && actx.setSinkId) actx.setSinkId(prefs.spk).catch(() => {});
+    }
     if (actx.state === 'suspended') actx.resume().catch(() => {});
     return actx;
   }
@@ -548,7 +638,7 @@
       for (let i = 0; i < m.buf.length; i++) { const v = m.buf[i] - 128; sum += v * v; }
       if (Math.sqrt(sum / m.buf.length) > 4) m.until = now + 350;
       const on = now < m.until;
-      if (on !== m.on) { m.on = on; const t = tiles.get(key); if (t) t.el.classList.toggle('speaking', on); }
+      if (on !== m.on) { m.on = on; const t = tiles.get(key); if (t) t.el.classList.toggle('speaking', on); const pl = pills.get(key); if (pl) pl.classList.toggle('speaking', on); }
     }
   }, 140);
 
@@ -615,6 +705,7 @@
     }
     const keys = new Set(want.map((w) => w.key));
     for (const k of [...tiles.keys()]) if (!keys.has(k)) dropTile(k);
+    const idleList = [];
 
     for (const w of want) {
       const t = tiles.get(w.key) || makeTile(w.key, w.kind);
@@ -628,6 +719,9 @@
         t.el.classList.toggle('novideo', !L.cam);
         t.mic.style.display = (!L.mic || !L.micOn) ? '' : 'none';
         ensureMeter('me', L.mic && L.micOn ? L.mic : null);
+        const idle = prefs.hideIdle && !L.cam && !L.scrV;
+        t.el.classList.toggle('idle-hidden', !!idle);
+        if (idle) idleList.push({ key: 'me', name: `${name} (você)`, muted: !L.mic || !L.micOn });
       } else if (w.key === 'me:s') {
         t.label.textContent = 'Sua tela'; t.video.muted = true;
         setSrc(t, new MediaStream([L.scrV]), L.scrV.id);
@@ -642,6 +736,10 @@
         t.el.classList.toggle('novideo', !hasVideo);
         t.mic.style.display = p.state.mic === false ? '' : 'none';
         ensureMeter(p.id, p.camStream.getAudioTracks()[0]);
+        // Só no microfone: sem câmera e sem tela. O bloco some, mas o som continua (o vídeo escondido segue tocando).
+        const idle = prefs.hideIdle && !p.state.cam && !p.state.screen;
+        t.el.classList.toggle('idle-hidden', !!idle);
+        if (idle) idleList.push({ key: p.id, name: p.name, muted: p.state.mic === false });
       } else {
         const v = p.state.viewers || 0;
         t.label.textContent = `Tela de ${p.name}${v ? ` · ${v} assistindo` : ''}`;
@@ -660,8 +758,32 @@
 
     const n = S.peers.size + 1;
     el.count.textContent = `${n} ${n === 1 ? 'pessoa' : 'pessoas'}`;
-    el.empty.hidden = S.peers.size > 0;
+    const shown = [...tiles.values()].filter((t) => !t.el.classList.contains('idle-hidden')).length;
+    el.empty.hidden = S.peers.size > 0 && shown > 0;
+    el.empty.textContent = S.peers.size > 0 ? 'Ninguém está com câmera ou tela ligada agora. Todo mundo continua falando normalmente.' : 'Só você por aqui. Toque em “Copiar convite” e mande para seus amigos.';
+    S.idleCount = idleList.length;
+    renderVoiceBar(idleList);
+    renderControls();
     layout();
+  }
+
+  const pills = new Map();
+  let pillSig = '';
+  function renderVoiceBar(list) {
+    const sigNow = list.map((i) => `${i.key}|${i.name}|${i.muted ? 1 : 0}`).join('\n');
+    el.voiceBar.hidden = !list.length;
+    if (sigNow === pillSig) return;
+    pillSig = sigNow; pills.clear(); el.voiceBar.textContent = '';
+    if (!list.length) return;
+    const lbl = document.createElement('span'); lbl.className = 'lbl'; lbl.textContent = 'Só no microfone:';
+    el.voiceBar.appendChild(lbl);
+    for (const i of list) {
+      const pill = document.createElement('span'); pill.className = 'pill'; pill.title = i.muted ? `${i.name} (microfone desligado)` : i.name;
+      if (i.muted) { const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('class', 'ic'); const u = document.createElementNS('http://www.w3.org/2000/svg', 'use'); u.setAttribute('href', '#i-mic-off'); svg.appendChild(u); pill.appendChild(svg); }
+      const nm = document.createElement('span'); nm.textContent = i.name; pill.appendChild(nm);
+      const m = meters.get(i.key); if (m && m.on) pill.classList.add('speaking');
+      pills.set(i.key, pill); el.voiceBar.appendChild(pill);
+    }
   }
 
   function focusKey() {
@@ -675,14 +797,16 @@
     return best ? `${best.id}:s` : null;
   }
 
+  let yOff = 0; // espaço ocupado pela faixa "Só no microfone" no topo
   function place(t, x, y, w, h) {
     t.el.style.width = `${Math.floor(w)}px`; t.el.style.height = `${Math.floor(h)}px`;
-    t.el.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    t.el.style.transform = `translate(${Math.round(x)}px, ${Math.round(y + yOff)}px)`;
   }
 
   function layout() {
-    const W = el.stage.clientWidth, H = el.stage.clientHeight;
-    const all = [...tiles.values()];
+    yOff = el.voiceBar.hidden ? 0 : el.voiceBar.offsetHeight + 8;
+    const W = el.stage.clientWidth, H = el.stage.clientHeight - yOff;
+    const all = [...tiles.values()].filter((t) => !t.el.classList.contains('idle-hidden'));
     if (!W || !H || !all.length) return;
     const gap = 10, fk = focusKey();
     all.forEach((t) => t.el.classList.remove('focused'));
@@ -962,6 +1086,7 @@
     el.msgs.appendChild(li);
     while (el.msgs.children.length > 200) el.msgs.firstChild.remove();
     el.msgs.scrollTop = el.msgs.scrollHeight;
+    if (m.id !== S.id) sfx('msg');
     if (!S.chatOpen && m.id !== S.id) { S.unread++; renderControls(); }
   }
 
@@ -986,6 +1111,10 @@
     setBtn(el.bMic, micOn ? 'mic' : 'mic-off', micOn ? 'Silenciar microfone' : 'Ativar microfone', micOn ? '' : 'warn');
     el.bCam.setAttribute('aria-pressed', String(!!L.cam));
     setBtn(el.bCam, L.cam ? 'cam' : 'cam-off', L.cam ? 'Desligar câmera' : 'Ligar câmera', L.cam ? 'on' : '');
+    el.bFlip.hidden = !(L.cam && S.camCount > 1);
+    el.bIdle.setAttribute('aria-pressed', String(!!prefs.hideIdle));
+    setBtn(el.bIdle, prefs.hideIdle ? 'eye-off' : 'eye', prefs.hideIdle ? 'Mostrar quem está só no microfone' : 'Ocultar quem está só no microfone', prefs.hideIdle ? 'on' : '');
+    if (prefs.hideIdle && S.idleCount) el.bIdle.dataset.badge = String(S.idleCount); else delete el.bIdle.dataset.badge;
     el.bScr.setAttribute('aria-pressed', String(!!L.scrV));
     setBtn(el.bScr, 'screen', L.scrV ? 'Parar de compartilhar a tela' : 'Compartilhar tela', L.scrV ? 'share' : '');
     el.bChat.setAttribute('aria-pressed', String(S.chatOpen));
@@ -1011,7 +1140,7 @@
     fill(el.selSpk, 'audiooutput', prefs.spk, 'Padrão do sistema', 'Saída');
     el.spkRow.hidden = !(HTMLMediaElement.prototype.setSinkId);
     el.selCamQ.value = prefs.camQ; el.selScrQ.value = prefs.scrQ; el.selScrCodec.value = prefs.scrCodec;
-    el.chkAuto.checked = !!prefs.autoWatch; el.chkEco.checked = !!prefs.eco; el.chkPreview.checked = !!prefs.preview; el.chkStats.checked = !!prefs.stats;
+    el.chkSfx.checked = !!prefs.sfx; el.chkAuto.checked = !!prefs.autoWatch; el.chkEco.checked = !!prefs.eco; el.chkPreview.checked = !!prefs.preview; el.chkStats.checked = !!prefs.stats;
   }
 
   /* ---------------------------------------------------------------- entrar / sair */
@@ -1045,7 +1174,8 @@
     L.mic = L.cam = L.scrV = L.scrA = null;
     for (const k of [...tiles.keys()]) dropTile(k);
     meters.clear(); last.clear(); statText.clear();
-    if (actx) { actx.close().catch(() => {}); actx = null; }
+    if (typeof msg !== 'string' && S.welcomed) sfx('me_leave');
+    if (actx) { const c = actx; actx = null; setTimeout(() => c.close().catch(() => {}), 900); } // deixa o som de saída terminar
     S.id = null; S.welcomed = false; S.focus = null; S.unread = 0; S.chatOpen = false;
     el.chat.hidden = true; el.msgs.textContent = '';
     el.room.hidden = true; el.lobby.hidden = false;
@@ -1066,6 +1196,8 @@
 
   el.bMic.addEventListener('click', toggleMic);
   el.bCam.addEventListener('click', () => setCam(!L.cam));
+  el.bFlip.addEventListener('click', flipCam);
+  el.bIdle.addEventListener('click', () => { prefs.hideIdle = !prefs.hideIdle; savePrefs(); syncTiles(); });
   el.bScr.addEventListener('click', () => (L.scrV ? stopShare() : openShareDialog()));
   el.selShareType.addEventListener('change', () => { prefs.shareType = el.selShareType.value; savePrefs(); el.shareHint.textContent = SHARE_HINT[prefs.shareType] || ''; });
   el.selShareQ.addEventListener('change', () => { prefs.scrQ = el.selShareQ.value; el.selScrQ.value = prefs.scrQ; savePrefs(); });
@@ -1108,6 +1240,7 @@
   el.selCamQ.addEventListener('change', async () => { prefs.camQ = el.selCamQ.value; savePrefs(); if (L.cam) { await setCam(false); await setCam(true); } tuneAll(); });
   el.selScrQ.addEventListener('change', () => { prefs.scrQ = el.selScrQ.value; savePrefs(); tuneAll(); });
   el.selScrCodec.addEventListener('change', () => { prefs.scrCodec = el.selScrCodec.value; savePrefs(); toast('Vale na próxima vez que você entrar na sala, e só se o seu amigo também escolher a mesma opção.', 7000); });
+  el.chkSfx.addEventListener('change', () => { prefs.sfx = el.chkSfx.checked; savePrefs(); sfx('unmute'); });
   el.chkEco.addEventListener('change', () => { prefs.eco = el.chkEco.checked; savePrefs(); if (!prefs.eco) S.peers.forEach((p) => sig(p.id, { ctl: 'rx', on: true })); });
   el.chkPreview.addEventListener('change', () => { prefs.preview = el.chkPreview.checked; savePrefs(); syncTiles(); });
   el.chkStats.addEventListener('change', () => setStatsOn(el.chkStats.checked));
