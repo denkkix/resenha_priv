@@ -18,11 +18,11 @@ if [ ! -f "$DIR/server/server.js" ] || [ ! -d "$DIR/app" ]; then
   exit 1
 fi
 
-# 1) Node.js 18 ou mais novo
+# 1) Node.js 22.13 ou mais novo (as contas usam o banco embutido do Node 22)
 precisa_node=1
 if command -v node >/dev/null 2>&1; then
-  major="$(node -p 'process.versions.node.split(".")[0]')"
-  if [ "$major" -ge 18 ]; then precisa_node=0; fi
+  # precisa de 22.13 ou mais novo (antes disso o banco embutido exige uma opção extra)
+  if node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=13)?0:1)'; then precisa_node=0; fi
 fi
 if [ "$precisa_node" -eq 1 ]; then
   echo "==> Instalando o Node.js 22 (repositório oficial NodeSource)..."

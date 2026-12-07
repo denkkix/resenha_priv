@@ -17,7 +17,7 @@
     set(k, v) { try { localStorage.setItem('resenha.' + k, JSON.stringify(v)); } catch { /* sem armazenamento */ } },
   };
   const prefs = Object.assign(
-    { name: '', server: '', mic: '', cam: '', spk: '', camQ: 'leve', scrQ: 'equilibrado', eco: true, preview: false, stats: false, autoWatch: false, shareType: 'window', scrCodec: 'auto', hideIdle: false, sfx: true },
+    { name: '', server: '', mic: '', cam: '', spk: '', camQ: 'leve', scrQ: 'equilibrado', eco: true, preview: false, stats: false, autoWatch: false, shareType: 'window', scrCodec: 'auto', hideIdle: false, fsSolo: false, shareCursor: 'auto', sfx: true, vols: {} },
     store.get('prefs', {})
   );
   const savePrefs = () => store.set('prefs', prefs);
@@ -26,11 +26,12 @@
     const q = new URLSearchParams(location.search).get('p');
     if (q) {
       const carry = JSON.parse(decodeURIComponent(escape(atob(q))));
-      if (!store.get('prefs', null)) for (const k of ['name', 'camQ', 'scrQ', 'eco', 'preview', 'stats', 'autoWatch', 'shareType', 'scrCodec', 'hideIdle', 'sfx']) if (carry[k] !== undefined && typeof carry[k] === typeof prefs[k]) prefs[k] = carry[k];
+      if (!store.get('prefs', null)) for (const k of ['name', 'camQ', 'scrQ', 'eco', 'preview', 'stats', 'autoWatch', 'shareType', 'scrCodec', 'hideIdle', 'fsSolo', 'shareCursor', 'sfx']) if (carry[k] !== undefined && typeof carry[k] === typeof prefs[k]) prefs[k] = carry[k];
       savePrefs();
       history.replaceState(null, '', location.pathname + location.hash);
     }
   } catch { /* ignora */ }
+  if (!['window', 'browser', 'monitor-game', 'monitor'].includes(prefs.shareType)) prefs.shareType = 'window'; // a opção "janela sem som" foi removida
 
   // kbps é só o teto: o WebRTC mede a internet e desce sozinho se não der.
   const CAM_Q = { leve: { w: 640, h: 360, fps: 30, kbps: 800 }, normal: { w: 1280, h: 720, fps: 30, kbps: 1800 } };
@@ -40,9 +41,9 @@
     // 60 quadros por segundo pedem bem mais banda que 30: tetos baixos fazem o WebRTC cortar quadros e resolução.
     leve: { w: 1280, h: 720, fps: SCR_FPS, kbps: 2500, hint: 'motion' },
     equilibrado: { w: 1280, h: 720, fps: SCR_FPS, kbps: 4500, hint: 'motion' },
-    alta: { w: 1920, h: 1080, fps: SCR_FPS, kbps: 8000, hint: 'motion' },
+    alta: { w: 1920, h: 1080, fps: SCR_FPS, kbps: 10000, hint: 'motion' },
   };
-  const scrSpec = () => ({ ...(SCR_Q[prefs.scrQ] || SCR_Q.equilibrado), pool: 16000 }); // pool: teto total de envio da tela, dividido só entre quem está assistindo
+  const scrSpec = () => ({ ...(SCR_Q[prefs.scrQ] || SCR_Q.equilibrado), pool: 30000 }); // pool: teto total de envio da tela, dividido só entre quem está assistindo
   const ROLE_MIC = 0, ROLE_CAM = 1, ROLE_SCR = 2, ROLE_SCRA = 3;
 
   /* ------------------------------------------------------------------ estado */
@@ -52,13 +53,17 @@
     peers: new Map(), leaving: false, welcomed: false, retry: 0, retryTimer: 0,
     focus: null, unread: 0, chatOpen: false, maxScreens: 0, build: '', staleWarned: false,
   };
-  const L = { mic: null, cam: null, scrV: null, scrA: null, micOn: true }; // mídia local
+  const L = { mic: null, cam: null, scrV: null, scrA: null, scrAV: null, micOn: true }; // mídia local
 
+  const okBadges = (l) => (Array.isArray(l) ? l.filter((b) => b && typeof b.e === 'string' && b.e.length <= 16 && typeof b.n === 'string').slice(0, 6).map((b) => ({ e: b.e, n: String(b.n).slice(0, 24) })) : []);
+  let ACCT = null; // { token, user, name } — conta guardada neste aparelho
+  try { const a = JSON.parse(localStorage.getItem('resenha.acct') || 'null'); if (a && typeof a.token === 'string' && a.user) ACCT = { token: a.token, user: String(a.user), name: String(a.name || a.user), id: Number(a.id) || 0, gif: Number(a.gif) || 0, badges: okBadges(a.badges) }; } catch { /* sem conta */ }
+  let HELD = null; // conta guardada enquanto a pessoa entra como convidado
   const el = {};
   for (const id of ['lobby', 'room', 'joinForm', 'name', 'code', 'server', 'adv', 'lobbyErr', 'joinBtn', 'createBtn',
     'stage', 'empty', 'roomCode', 'count', 'net', 'live', 'copyInvite', 'chat', 'msgs', 'chatForm', 'chatInput',
-    'bMic', 'bCam', 'bFlip', 'bIdle', 'voiceBar', 'chkSfx', 'bScr', 'bChat', 'bSet', 'bLeave', 'settings', 'selMic', 'selCam', 'selSpk', 'spkRow',
-    'selCamQ', 'selScrQ', 'verInfo', 'shareDlg', 'shareHint', 'selShareType', 'selShareQ', 'btnShareGo', 'btnShareCancel', 'chkAuto', 'selScrCodec', 'chkEco', 'chkPreview', 'chkStats', 'btnDiag', 'toast']) el[id] = document.getElementById(id);
+    'bMic', 'bCam', 'bFlip', 'bIdle', 'voiceBar', 'chkSfx', 'bScr', 'bChat', 'bFs', 'bFsCams', 'bVol', 'bSet', 'bLeave', 'settings', 'selMic', 'selCam', 'selSpk', 'spkRow',
+    'selCamQ', 'selScrQ', 'verInfo', 'shareDlg', 'shareHint', 'selShareType', 'selShareQ', 'selShareCursor', 'landing', 'landGuest', 'landAccount', 'lobbyBack', 'btnShareGo', 'btnShareCancel', 'gameDlg', 'btnGameGo', 'btnGameSkip', 'chkAuto', 'selScrCodec', 'chkEco', 'chkPreview', 'chkStats', 'btnDiag', 'toast', 'avatarPrev', 'lobbyAvatar', 'btnAvatarPick', 'btnAvatarClear', 'fileAvatar', 'volDlg', 'volList', 'volEmpty', 'acctDlg', 'acctForm', 'acctTitle', 'tabLogin', 'tabNew', 'tabCode', 'acCodeBox', 'acCode', 'acPassLbl', 'acUser', 'acUserHint', 'acNameBox', 'acName', 'acPass', 'acPassHint', 'acErr', 'acCancel', 'acGo', 'acctChip', 'acctChipName', 'acctOut', 'landAcctKicker', 'landAcctText', 'landAcctGo']) el[id] = document.getElementById(id);
 
   /* ------------------------------------------------------------------- utils */
   let toastTimer = 0;
@@ -116,7 +121,7 @@
     let ws;
     try { ws = new WebSocket(url); } catch { return leave('Endereço do servidor inválido.'); }
     S.ws = ws;
-    ws.onopen = () => ws.send(JSON.stringify({ t: 'join', room: S.room, name: S.name, id: S.id || undefined }));
+    ws.onopen = () => ws.send(JSON.stringify({ t: 'join', room: S.room, name: S.name, token: ACCT ? ACCT.token : undefined, id: S.id || undefined, avatar: S.avatar || undefined }));
     ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } onServer(m); };
     ws.onerror = () => { /* o onclose cuida */ };
     ws.onclose = () => {
@@ -133,6 +138,8 @@
     switch (m.t) {
       case 'welcome': {
         if (S.id && m.id !== S.id) { for (const id of [...S.peers.keys()]) removePeer(id); } // perdemos o lugar: recomeça
+        if (m.name) S.name = m.name;
+        if (ACCT && m.badges) ACCT.badges = okBadges(m.badges);
         S.id = m.id; S.ice = m.ice && m.ice.length ? m.ice : S.ice; S.max = m.max || S.max;
         S.maxScreens = (m.limits && Number(m.limits.screens)) || 0;
         // O servidor foi atualizado enquanto esta janela estava aberta: avisa sem derrubar a chamada.
@@ -179,10 +186,28 @@
         syncTiles();
         break;
       }
+      case 'avatar': {
+        const p = S.peers.get(m.id); if (!p) break;
+        if ('avatar' in m) p.avatar = okAvatar(m.avatar) ? m.avatar : '';
+        if ('gif' in m) p.gif = Number(m.gif) || 0;
+        syncTiles();
+        break;
+      }
+      case 'badges': {
+        if (m.id === S.id) { if (ACCT) setAcct({ ...ACCT, badges: okBadges(m.badges) }); syncTiles(); break; }
+        const p = S.peers.get(m.id); if (!p) break;
+        p.badges = okBadges(m.badges); syncTiles(); break;
+      }
+      case 'rename': {
+        if (m.id === S.id) { S.name = String(m.name || S.name); if (ACCT) setAcct({ ...ACCT, name: S.name }); syncTiles(); break; }
+        const p = S.peers.get(m.id); if (!p) break;
+        p.name = String(m.name || p.name).slice(0, 24); syncTiles(); break;
+      }
       case 'chat': onChat(m); break;
       case 'error': {
         if (m.max) S.max = m.max;
-        const text = { 'sala-cheia': `A sala está cheia (máximo de ${S.max} pessoas).`, 'codigo-invalido': 'Esse código de sala não é válido.', 'servidor-cheio': 'O servidor está lotado agora. Tente de novo em instantes.' }[m.code] || 'Não foi possível entrar na sala.';
+        const text = { 'sala-cheia': `A sala está cheia (máximo de ${S.max} pessoas).`, 'codigo-invalido': 'Esse código de sala não é válido.', 'servidor-cheio': 'O servidor está lotado agora. Tente de novo em instantes.', 'nome-reservado': 'Esse nome pertence a alguém que tem conta. Escolha outro nome ou entre na sua conta.', 'sessao-invalida': 'Sua sessão expirou. Entre na conta de novo.' }[m.code] || 'Não foi possível entrar na sala.';
+        if (m.code === 'sessao-invalida') { setAcct(null); landingShow(); }
         leave(text);
         break;
       }
@@ -206,9 +231,9 @@
   /* ------------------------------------------------------------- pessoas / WebRTC */
   function addPeer(p) {
     let peer = S.peers.get(p.id);
-    if (peer) { if (p.name) peer.name = p.name; if (p.state) peer.state = p.state; return peer; }
+    if (peer) { if (p.name) peer.name = p.name; if (p.acct !== undefined) peer.acct = !!p.acct; if (p.state) peer.state = p.state; if (p.avatar !== undefined) peer.avatar = okAvatar(p.avatar) ? p.avatar : ''; if (p.badges) peer.badges = okBadges(p.badges); if (p.uid) peer.uid = p.uid; if (p.gif !== undefined) peer.gif = Number(p.gif) || 0; return peer; }
     peer = {
-      id: p.id, name: p.name || 'Amigo', state: Object.assign({ mic: true, cam: false, screen: false, viewers: 0 }, p.state),
+      id: p.id, name: p.name || 'Amigo', acct: !!p.acct, uid: p.uid || 0, gif: Number(p.gif) || 0, badges: okBadges(p.badges), avatar: okAvatar(p.avatar) ? p.avatar : '', state: Object.assign({ mic: true, cam: false, screen: false, viewers: 0 }, p.state),
       pc: null, camStream: new MediaStream(), scrStream: new MediaStream(),
       offerer: false, q: Promise.resolve(), pending: [], rxVideo: true, tries: 0, rt: 0, screenSince: 0, watch: 0, stuck: false, watching: false, wantsScreen: false,
     };
@@ -466,17 +491,24 @@
 
   const SHARE_HINT = {
     window: 'Você escolhe a janela na tela do sistema. Só o som dessa janela é compartilhado.',
-    'window-silent': 'Como “uma janela”, mas sem pedir o som. Use se a janela escolhida (principalmente de navegador, como Chrome ou Edge) trava ou não começa.',
     browser: 'Você escolhe a aba. O som dela vai junto.',
-    monitor: 'A tela toda aparece para os amigos. O som do computador não é compartilhado.',
+    'monitor-game': 'A tela toda aparece para os amigos e, em seguida, você escolhe a janela do jogo só para levar o som dela. O Discord e o resto do som do computador ficam de fora. São dois seletores do sistema, um de cada vez.',
+    monitor: 'A tela toda aparece para os amigos, com TODO o som do computador: jogo, música, Discord, avisos do Windows. Só as vozes da Resenha ficam de fora (para não dar eco). Se quiser só o som de um jogo, use “Uma janela”. No seletor do sistema, deixe marcada a opção de compartilhar o áudio do sistema.',
   };
+  // Só dá para mandar o som do computador inteiro se o navegador consegue tirar dele o som que a própria Resenha toca
+  // (as vozes dos amigos). Sem isso os amigos ouviriam a si mesmos.
+  const canRestrictOwn = () => { try { return !!navigator.mediaDevices.getSupportedConstraints().restrictOwnAudio; } catch { return false; } };
   // Tipo escolhido -> dicas que o navegador entende (ele pode ignorá-las; o som é conferido depois).
   function shareOptions(type, q) {
-    const silent = type === 'window-silent' || type === 'monitor';
-    const video = { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps, max: q.fps }, displaySurface: type === 'window-silent' ? 'window' : type };
+    const video = { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps, max: q.fps }, displaySurface: type === 'monitor-game' ? 'monitor' : type };
+    if (prefs.shareCursor === 'never') video.cursor = 'never'; // sem desenhar o mouse em cada quadro (e sem mexer no cursor do jogo)
     const o = { video, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, windowAudio: 'window', systemAudio: 'exclude' };
-    if (silent) { o.audio = false; delete o.windowAudio; }
-    if (type !== 'monitor') o.monitorTypeSurfaces = 'exclude';
+    if (type === 'monitor') {
+      // Tela inteira: som do computador, menos o que a própria página toca (as vozes dos amigos). Sem esse filtro, sem som.
+      delete o.windowAudio; o.systemAudio = 'include';
+      if (canRestrictOwn()) o.audio.restrictOwnAudio = true; else o.audio = false;
+    } else if (type === 'monitor-game') { o.audio = false; delete o.windowAudio; // a imagem é a tela inteira; o som vem depois, de uma janela só
+    } else o.monitorTypeSurfaces = 'exclude';
     if (type === 'browser') o.selfBrowserSurface = 'exclude';
     return o;
   }
@@ -487,7 +519,7 @@
     if (S.sharePending) return toast(PENDING_MSG, 14000);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) return toast('Este sistema não deixa compartilhar a tela.');
     if (S.maxScreens && sharingNow() >= S.maxScreens) return toast(limitMsg(S.maxScreens));
-    el.selShareType.value = prefs.shareType; el.selShareQ.value = prefs.scrQ;
+    el.selShareType.value = prefs.shareType; el.selShareQ.value = prefs.scrQ; el.selShareCursor.value = prefs.shareCursor;
     el.shareHint.textContent = SHARE_HINT[el.selShareType.value] || '';
     if (typeof el.shareDlg.showModal === 'function') el.shareDlg.showModal(); else startShare();
   }
@@ -498,18 +530,18 @@
     if (S.sharePending) return toast(PENDING_MSG, 14000);
     const q = scrSpec(), type = prefs.shareType;
     let s;
-    shareLog(`pedi a captura ao sistema (${type}${'audio' in shareOptions(type, q) && shareOptions(type, q).audio ? ', com áudio' : ', sem áudio'})`);
+    shareLog(`pedi a captura ao sistema (${type}${'audio' in shareOptions(type, q) && shareOptions(type, q).audio ? ', com áudio' : ', sem áudio'}${prefs.shareCursor === 'never' ? ', mouse oculto' : ''})`);
     const t0 = performance.now();
     // Se o sistema nunca responder (seletor travado ou escondido), a pessoa fica sem saber: avisa depois de um tempo.
     const waitMs = Number((window.RESENHA_CONFIG || {}).pickerWaitMs) || 25000;
-    const hang = setTimeout(() => { shareLog(`sem resposta do sistema há ${Math.round(waitMs / 1000)} s`); toast('O Windows ainda não respondeu à escolha da janela. Se o seletor sumiu ou travou, feche-o e tente de novo escolhendo “Uma janela (sem som)”. Se não adiantar, aperte F5 (ou feche e abra o app): enquanto o pedido ficar pendurado, nenhuma outra tela consegue ser escolhida.', 14000); }, waitMs);
+    const hang = setTimeout(() => { shareLog(`sem resposta do sistema há ${Math.round(waitMs / 1000)} s`); toast('O Windows ainda não respondeu à escolha da janela. Se o seletor sumiu ou travou, feche-o e tente de novo (ou escolha uma aba ou a tela inteira). Se não adiantar, aperte F5 (ou feche e abra o app): enquanto o pedido ficar pendurado, nenhuma outra tela consegue ser escolhida.', 14000); }, waitMs);
     S.sharePending = true;
     try { s = await navigator.mediaDevices.getDisplayMedia(shareOptions(type, q)); } catch (e) { clearTimeout(hang); S.sharePending = false; shareLog(`o sistema respondeu com erro: ${e && e.name}`); return shareFailed(e); }
     clearTimeout(hang); S.sharePending = false;
     let pick;
     try {
       L.scrV = s.getVideoTracks()[0];
-      { let st = {}; try { st = L.scrV.getSettings(); } catch { /* ok */ } shareLog(`captura recebida em ${Math.round(performance.now() - t0)} ms: ${st.displaySurface || '?'} ${st.width || '?'}×${st.height || '?'}, ${s.getAudioTracks().length ? 'com' : 'sem'} áudio`); }
+      { let st = {}; try { st = L.scrV.getSettings(); } catch { /* ok */ } shareLog(`captura recebida em ${Math.round(performance.now() - t0)} ms: ${st.displaySurface || '?'} ${st.width || '?'}×${st.height || '?'}, ${s.getAudioTracks().length ? 'com' : 'sem'} áudio${st.cursor ? ', mouse ' + st.cursor : ''}`); }
       pick = shareAudioPolicy(s, L.scrV);
       L.scrA = pick.audio;
       if ('contentHint' in L.scrV) L.scrV.contentHint = q.hint;
@@ -522,11 +554,15 @@
       setTimeout(() => { if (L.scrV === vt && vt.muted) { shareLog('a captura não entregou quadros em 4 s'); toast('A captura começou, mas nenhuma imagem está chegando. Essa janela pode estar protegida, minimizada ou bloqueada pelo Windows: tente outra janela ou a tela inteira.', 12000); } }, 4000);
     } catch (e) {
       s.getTracks().forEach((t) => { try { t.stop(); } catch { /* ok */ } });
-      stopShare(); L.scrV = L.scrA = null; renderControls();
+      stopShare(); L.scrV = L.scrA = L.scrAV = null; renderControls();
       return shareFailed(e, 'A tela foi capturada, mas não consegui enviá-la');
     }
-    if (pick.why === 'monitor') toast('Você escolheu a tela inteira: o som do computador não é compartilhado. Para compartilhar o som, escolha uma janela.', 8000);
-    else if (!L.scrA && type !== 'monitor' && type !== 'window-silent') toast(pick.why === 'unknown' ? 'Sua tela está no ar, sem som: não consegui confirmar de onde viria o áudio.' : 'Sua tela está no ar, sem som: este sistema não ofereceu o áudio dessa janela.', 8000);
+    if (type === 'monitor-game') return askGameAudio();
+    if (!L.scrA) {
+      if (pick.why === 'echo' || (type === 'monitor' && !canRestrictOwn())) toast('Sua tela está no ar, sem som: o sistema não conseguiu tirar as vozes dos amigos do som do computador (daria eco). Atualize o Edge/WebView2, ou transmita uma janela.', 12000);
+      else if (type === 'monitor') toast('Sua tela está no ar, sem som: o seletor do sistema não ofereceu o som do computador (confira se a opção de compartilhar o áudio do sistema estava marcada).', 10000);
+      else toast(pick.why === 'unknown' ? 'Sua tela está no ar, sem som: não consegui confirmar de onde viria o áudio.' : 'Sua tela está no ar, sem som: este sistema não ofereceu o áudio dessa janela.', 8000);
+    }
   }
 
   // Passos da transmissão, para o diagnóstico mostrar onde parou quando "nada acontece".
@@ -545,26 +581,73 @@
   }
 
   /*
-   * Regra do som da tela: só o áudio da JANELA (ou da aba) escolhida. Nunca o som do computador inteiro.
-   * O navegador recebe a dica windowAudio:'window', mas dicas podem ser ignoradas; por isso aqui o app confere o que veio:
-   *  - tela inteira ('monitor') com áudio  => é o som do sistema todo: descartado
-   *  - janela ou aba ('window'/'browser')   => mantido
+   * Regra do som da tela:
+   *  - janela ou aba ('window'/'browser')  => o áudio dela é mantido
+   *  - tela inteira ('monitor')            => som do computador, mas só se o navegador confirmar que tirou dele o som da própria
+   *                                           Resenha (restrictOwnAudio); senão seria o eco das vozes dos amigos: descartado
    *  - não deu para saber o que foi escolhido => descartado, por segurança
+   * O navegador recebe dicas (windowAudio, systemAudio, restrictOwnAudio), mas dicas podem ser ignoradas: por isso o app confere.
    */
   function shareAudioPolicy(stream, video) {
     const tracks = stream.getAudioTracks();
     if (!tracks.length) return { audio: null, why: 'none' };
-    let surface;
+    let surface, own;
     try { surface = video.getSettings().displaySurface; } catch { /* ok */ }
     if (surface === 'window' || surface === 'browser') return { audio: tracks[0], why: '' };
+    if (surface === 'monitor') { try { own = tracks[0].getSettings().restrictOwnAudio; } catch { /* ok */ } if (own === true) return { audio: tracks[0], why: '' }; }
     for (const t of tracks) { try { t.stop(); } catch { /* ok */ } try { stream.removeTrack(t); } catch { /* ok */ } }
-    return { audio: null, why: surface === 'monitor' ? 'monitor' : 'unknown' };
+    return { audio: null, why: surface === 'monitor' ? 'echo' : 'unknown' };
+  }
+
+  /*
+   * Tela inteira + som só de um jogo. O navegador não sabe excluir um programa (como o Discord) do som da tela inteira,
+   * mas sabe pegar o som de UMA janela. Então: 1) a tela inteira vai no ar sem som; 2) a pessoa escolhe a janela do jogo
+   * em um segundo seletor (precisa de outro clique: cada pedido de captura exige um gesto novo); a imagem dessa janela
+   * não é usada (fica a 1 quadro por segundo, para quase não pesar) e só o som dela vai para os amigos.
+   */
+  function askGameAudio() {
+    if (!L.scrV) return;
+    if (typeof el.gameDlg.showModal === 'function') el.gameDlg.showModal(); else pickGameAudio();
+  }
+  function gameAudioOptions() {
+    return {
+      video: { width: { ideal: 320 }, height: { ideal: 180 }, frameRate: { ideal: 1, max: 1 }, displaySurface: 'window' },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      windowAudio: 'window', systemAudio: 'exclude', monitorTypeSurfaces: 'exclude', selfBrowserSurface: 'exclude',
+    };
+  }
+  async function pickGameAudio() {
+    const main = L.scrV;
+    if (!main) return;
+    if (S.sharePending) return toast(PENDING_MSG, 14000);
+    shareLog('pedi a janela do jogo, só para o som');
+    S.sharePending = true;
+    let s;
+    try { s = await navigator.mediaDevices.getDisplayMedia(gameAudioOptions()); } catch (e) {
+      S.sharePending = false; shareLog(`janela do som: ${e && e.name}`);
+      return toast('Sua tela está no ar, sem som: você não escolheu a janela do jogo. Para tentar de novo, pare a transmissão e comece outra vez.', 10000);
+    }
+    S.sharePending = false;
+    if (L.scrV !== main) { s.getTracks().forEach((t) => { try { t.stop(); } catch { /* ok */ } }); return; } // a transmissão acabou enquanto escolhia
+    const v = s.getVideoTracks()[0], a = s.getAudioTracks()[0];
+    let surface; try { surface = v && v.getSettings().displaySurface; } catch { /* ok */ }
+    if (!a || (surface !== 'window' && surface !== 'browser')) {
+      s.getTracks().forEach((t) => { try { t.stop(); } catch { /* ok */ } });
+      shareLog(`janela do som: ${a ? `escolheram ${surface || '?'}, descartado` : 'sem áudio'}`);
+      return toast(a ? 'Sua tela está no ar, sem som: a escolha leva o som do computador inteiro (com o Discord). Escolha a janela do jogo, não uma tela.' : 'Sua tela está no ar, sem som: o sistema não ofereceu o áudio dessa janela.', 12000);
+    }
+    L.scrAV = v; L.scrA = a;
+    a.addEventListener('ended', () => { if (L.scrA === a) { L.scrA = null; pushTrack(ROLE_SCRA, null); tuneAll(); } }); // a janela do jogo fechou
+    await pushTrack(ROLE_SCRA, a); tuneAll();
+    shareLog('som da janela do jogo no ar');
+    toast('Pronto: a tela inteira vai com o som só dessa janela.', 5000);
   }
 
   function stopShare() {
     if (!L.scrV) return;
-    for (const t of [L.scrV, L.scrA]) if (t) t.stop();
-    L.scrV = L.scrA = null;
+    if (el.gameDlg.open) el.gameDlg.close();
+    for (const t of [L.scrV, L.scrA, L.scrAV]) if (t) t.stop();
+    L.scrV = L.scrA = L.scrAV = null;
     S.peers.forEach((p) => { p.wantsScreen = false; });
     pushTrack(ROLE_SCR, null); pushTrack(ROLE_SCRA, null); tuneAll();
     sendState(); syncTiles(); renderControls();
@@ -644,6 +727,7 @@
 
   /* -------------------------------------------------------------------- telas (tiles) */
   const tiles = new Map();
+  let tap = null; // último clique em um bloco (para reconhecer o duplo clique)
 
   function makeTile(key, kind) {
     const root = document.createElement('div');
@@ -674,10 +758,37 @@
       ctaBtn.addEventListener('click', (e) => { e.stopPropagation(); setWatching(S.peers.get(pid), true); });
       leave.addEventListener('click', (e) => { e.stopPropagation(); setWatching(S.peers.get(pid), false); });
     }
-    root.addEventListener('click', () => { S.focus = (focusKey() === key) ? '-' : key; layout(); });
-    root.addEventListener('dblclick', () => { if (document.fullscreenElement) document.exitFullscreen(); else root.requestFullscreen && root.requestFullscreen().catch(() => {}); });
+    const fsBtn = document.createElement('button'); fsBtn.type = 'button'; fsBtn.className = 'fs-btn';
+    fsBtn.title = 'Tela cheia'; fsBtn.setAttribute('aria-label', 'Tela cheia');
+    const fsUse = document.createElementNS('http://www.w3.org/2000/svg', 'use'); fsUse.setAttribute('href', '#i-expand');
+    const fsIc = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); fsIc.setAttribute('class', 'ic'); fsIc.appendChild(fsUse);
+    fsBtn.appendChild(fsIc);
+    root.appendChild(fsBtn);
+    fsBtn.addEventListener('click', (e) => { e.stopPropagation(); fsToggleTile(tiles.get(key)); });
+    const volBtn = document.createElement('button'); volBtn.type = 'button'; volBtn.className = 'vol-btn';
+    volBtn.title = 'Volume'; volBtn.setAttribute('aria-label', 'Volume');
+    const volUse = document.createElementNS('http://www.w3.org/2000/svg', 'use'); volUse.setAttribute('href', '#i-vol');
+    const volIc = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); volIc.setAttribute('class', 'ic'); volIc.appendChild(volUse);
+    volBtn.appendChild(volIc);
+    root.appendChild(volBtn);
+    volBtn.addEventListener('click', (e) => { e.stopPropagation(); openVolumes(key.replace(/:s$/, '')); });
+    volBtn.addEventListener('dblclick', (e) => e.stopPropagation());
+    root.addEventListener('click', (e) => {
+      const now = Date.now();
+      // Duplo clique = tela cheia. O 1º clique já mexeu na grade (o 2º pode cair em outro bloco), então reconhecemos pelo
+      // número do clique e usamos o bloco do 1º, desfazendo o que ele fez.
+      if (e.detail > 1 && tap && now - tap.at < 700) {
+        const first = tap; tap = null;
+        if (!FS.kind) { S.focus = first.focus; layout(); }
+        fsToggleTile(tiles.get(first.key));
+        return;
+      }
+      tap = { key, at: now, focus: S.focus };
+      if (FS.kind) return;
+      S.focus = (focusKey() === key) ? '-' : key; layout();
+    });
     el.stage.appendChild(root);
-    const t = { key, kind, el: root, video, avatar, label, mic, stats, src: null, ...t0 };
+    const t = { key, kind, el: root, video, avatar, label, mic, stats, fsBtn, fsUse, volBtn, vol: 1, mes: null, gain: null, srcTrack: null, src: null, ...t0 };
     tiles.set(key, t);
     if (prefs.spk && video.setSinkId) video.setSinkId(prefs.spk).catch(() => {});
     return t;
@@ -686,6 +797,7 @@
   function dropTile(key) {
     const t = tiles.get(key); if (!t) return;
     t.video.srcObject = null; t.el.remove(); tiles.delete(key);
+    try { if (t.mes) t.mes.disconnect(); if (t.gain) t.gain.disconnect(); } catch { /* ok */ }
     const m = meters.get(key); if (m) { try { m.src.disconnect(); } catch { /* ok */ } meters.delete(key); }
     statText.delete(key); last.delete(key);
   }
@@ -712,39 +824,42 @@
       const p = w.peer;
       if (w.key === 'me') {
         const name = S.name || 'Você';
-        t.label.textContent = `${name} (você)`;
-        t.avatar.textContent = initial(name); t.avatar.style.background = colorFor(name);
+        setLabel(t.label, `${name} (você)`, ACCT ? ACCT.badges : []); t.label.toggleAttribute('data-guest', !ACCT);
+        paintAvatar(t.avatar, name, S.avatar, selfGif());
         t.video.muted = true;
         setSrc(t, L.cam ? new MediaStream([L.cam]) : null, L.cam ? L.cam.id : '');
         t.el.classList.toggle('novideo', !L.cam);
         t.mic.style.display = (!L.mic || !L.micOn) ? '' : 'none';
         ensureMeter('me', L.mic && L.micOn ? L.mic : null);
-        const idle = prefs.hideIdle && !L.cam && !L.scrV;
+        // Na tela cheia da transmissão a faixa mostra só quem está com câmera; o resto vira um nome na faixa de cima.
+        const idle = FS.kind === 'tile' ? !L.cam : (prefs.hideIdle && !L.cam && !L.scrV);
         t.el.classList.toggle('idle-hidden', !!idle);
-        if (idle) idleList.push({ key: 'me', name: `${name} (você)`, muted: !L.mic || !L.micOn });
+        if (idle && !L.scrV) idleList.push({ key: 'me', bdg: ACCT ? ACCT.badges : [], guest: !ACCT, name: `${name} (você)`, muted: !L.mic || !L.micOn, photo: S.avatar, gif: selfGif() });
       } else if (w.key === 'me:s') {
         t.label.textContent = 'Sua tela'; t.video.muted = true;
         setSrc(t, new MediaStream([L.scrV]), L.scrV.id);
         t.el.classList.remove('novideo'); t.mic.style.display = 'none';
       } else if (w.kind === 'cam') {
         const connecting = !p.pc || p.pc.connectionState !== 'connected';
-        t.label.textContent = !connecting ? p.name : `${p.name} · ${p.stuck ? 'sem conexão' : 'conectando…'}`;
-        t.avatar.textContent = initial(p.name); t.avatar.style.background = colorFor(p.name);
-        t.video.muted = false;
+        setLabel(t.label, !connecting ? p.name : `${p.name} · ${p.stuck ? 'sem conexão' : 'conectando…'}`, p.badges); t.label.toggleAttribute('data-guest', !p.acct);
+        paintAvatar(t.avatar, p.name, p.avatar, peerGif(p));
+        t.el.classList.add('remote');
         setSrc(t, p.camStream, p.id);
+        setTileVol(t, volFor(p.name, 'v'));
         const hasVideo = p.state.cam && p.camStream.getVideoTracks().length > 0;
         t.el.classList.toggle('novideo', !hasVideo);
         t.mic.style.display = p.state.mic === false ? '' : 'none';
         ensureMeter(p.id, p.camStream.getAudioTracks()[0]);
         // Só no microfone: sem câmera e sem tela. O bloco some, mas o som continua (o vídeo escondido segue tocando).
-        const idle = prefs.hideIdle && !p.state.cam && !p.state.screen;
+        const idle = FS.kind === 'tile' ? !p.state.cam : (prefs.hideIdle && !p.state.cam && !p.state.screen);
         t.el.classList.toggle('idle-hidden', !!idle);
-        if (idle) idleList.push({ key: p.id, name: p.name, muted: p.state.mic === false });
+        if (idle && !p.state.screen) idleList.push({ key: p.id, bdg: p.badges, guest: !p.acct, gif: peerGif(p), name: p.name, muted: p.state.mic === false, photo: p.avatar });
       } else {
         const v = p.state.viewers || 0;
         t.label.textContent = `Tela de ${p.name}${v ? ` · ${v} assistindo` : ''}`;
-        t.video.muted = false;
+        t.el.classList.add('remote');
         setSrc(t, p.watching ? p.scrStream : null, `${p.id}:s${p.watching ? 1 : 0}`);
+        setTileVol(t, volFor(p.name, 's'));
         t.el.classList.toggle('locked', !p.watching);
         t.el.classList.toggle('watching', p.watching);
         t.el.classList.toggle('novideo', !p.watching);
@@ -762,15 +877,20 @@
     el.empty.hidden = S.peers.size > 0 && shown > 0;
     el.empty.textContent = S.peers.size > 0 ? 'Ninguém está com câmera ou tela ligada agora. Todo mundo continua falando normalmente.' : 'Só você por aqui. Toque em “Copiar convite” e mande para seus amigos.';
     S.idleCount = idleList.length;
-    renderVoiceBar(idleList);
+    if (el.volDlg.open) renderVolumes(false);
+    // Tela cheia da transmissão: com "só a transmissão", some todo o resto
+    const solo = FS.kind === 'tile' && !!prefs.fsSolo;
+    for (const t of tiles.values()) t.el.classList.toggle('solo-hidden', solo && t !== FS.tile);
+    renderVoiceBar(solo ? [] : idleList);
     renderControls();
+    if (FS.kind === 'tile' && !fsCanTile(FS.tile)) fsLeave();
     layout();
   }
 
   const pills = new Map();
   let pillSig = '';
   function renderVoiceBar(list) {
-    const sigNow = list.map((i) => `${i.key}|${i.name}|${i.muted ? 1 : 0}`).join('\n');
+    const sigNow = list.map((i) => `${i.key}|${bdgSig(i.bdg)}|${i.name}|${i.gif ? (stills.get(i.gif) ? 2 : 1) : 0}|${i.guest ? 1 : 0}|${i.muted ? 1 : 0}|${i.photo ? i.photo.length + i.photo.slice(-12) : ''}`).join('\n');
     el.voiceBar.hidden = !list.length;
     if (sigNow === pillSig) return;
     pillSig = sigNow; pills.clear(); el.voiceBar.textContent = '';
@@ -780,7 +900,8 @@
     for (const i of list) {
       const pill = document.createElement('span'); pill.className = 'pill'; pill.title = i.muted ? `${i.name} (microfone desligado)` : i.name;
       if (i.muted) { const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('class', 'ic'); const u = document.createElementNS('http://www.w3.org/2000/svg', 'use'); u.setAttribute('href', '#i-mic-off'); svg.appendChild(u); pill.appendChild(svg); }
-      const nm = document.createElement('span'); nm.textContent = i.name; pill.appendChild(nm);
+      const pa = document.createElement('span'); pa.className = 'pa'; paintAvatar(pa, i.name, i.photo, i.gif); pill.prepend(pa);
+      const nm = document.createElement('span'); setLabel(nm, i.name, i.bdg); nm.toggleAttribute('data-guest', !!i.guest); pill.appendChild(nm);
       const m = meters.get(i.key); if (m && m.on) pill.classList.add('speaking');
       pills.set(i.key, pill); el.voiceBar.appendChild(pill);
     }
@@ -806,7 +927,7 @@
   function layout() {
     yOff = el.voiceBar.hidden ? 0 : el.voiceBar.offsetHeight + 8;
     const W = el.stage.clientWidth, H = el.stage.clientHeight - yOff;
-    const all = [...tiles.values()].filter((t) => !t.el.classList.contains('idle-hidden'));
+    const all = [...tiles.values()].filter((t) => !t.el.classList.contains('idle-hidden') && !t.el.classList.contains('solo-hidden'));
     if (!W || !H || !all.length) return;
     const gap = 10, fk = focusKey();
     all.forEach((t) => t.el.classList.remove('focused'));
@@ -849,6 +970,359 @@
     });
   }
   new ResizeObserver(layout).observe(el.stage);
+
+
+  /* ------------------------------------------------------------------ foto de perfil */
+  // A foto é escolhida no computador, recortada em quadrado e reduzida aqui mesmo (160×160, JPEG); só esse texto pequeno viaja.
+  const AVATAR_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+  const okAvatar = (a) => typeof a === 'string' && a.length <= 24000 && AVATAR_RE.test(a);
+  S.avatar = (() => { const a = store.get('avatar', ''); return okAvatar(a) ? a : ''; })();
+
+  // Insígnias: só emoji ao lado do nome; o nome da insígnia aparece ao passar o mouse.
+  const bdgSig = (l) => (l && l.length ? l.map((b) => b.e + b.n).join(',') : '');
+  function setLabel(node, text, badges) {
+    node.textContent = text;
+    for (const b of badges || []) { const sp = document.createElement('span'); sp.className = 'bdg'; sp.textContent = b.e; sp.title = b.n; sp.setAttribute('aria-label', `Insígnia: ${b.n}`); node.appendChild(sp); }
+  }
+
+  // Foto GIF da conta: parada (primeiro quadro) quando a pessoa está calada, animada enquanto fala.
+  // Quem alterna é o CSS (classe .speaking do bloco), então não custa nada falando ou não.
+  const gifUrl = (uid, ver) => (uid && ver && apiBase() ? `${apiBase()}/api/avatar/${uid}?v=${ver}` : '');
+  const selfGif = () => (ACCT && ACCT.gif ? gifUrl(ACCT.id, ACCT.gif) : '');
+  const peerGif = (p) => (p.acct ? gifUrl(p.uid, p.gif) : '');
+  const stills = new Map(); // url do GIF -> url do quadro parado ('' = ainda preparando ou falhou)
+  function stillFor(url) {
+    if (stills.has(url)) return stills.get(url);
+    stills.set(url, '');
+    (async () => {
+      try {
+        const r = await fetch(url); if (!r.ok) throw new Error('http');
+        const bmp = await createImageBitmap(await r.blob());
+        const cv = document.createElement('canvas'); cv.width = bmp.width; cv.height = bmp.height;
+        cv.getContext('2d').drawImage(bmp, 0, 0); if (bmp.close) bmp.close();
+        const blob = await new Promise((ok) => cv.toBlob(ok, 'image/png'));
+        stills.set(url, URL.createObjectURL(blob));
+        syncTiles(); renderAvatarUI(); if (el.volDlg.open) renderVolumes(true);
+      } catch { /* sem o quadro parado, fica a letra */ }
+    })();
+    return '';
+  }
+
+  function paintAvatar(node, name, photo, gif) {
+    const still = gif ? stillFor(gif) : '';
+    const v = gif && still ? `g${gif}` : photo ? `p${photo.length}${photo.slice(-20)}` : `i${name}`;
+    if (node._pv === v) return;
+    node._pv = v;
+    if (gif && still) {
+      node.textContent = ''; node.style.background = '';
+      node.style.backgroundSize = 'cover'; node.style.backgroundPosition = 'center'; node.style.backgroundRepeat = 'no-repeat';
+      node.style.setProperty('--still', `url("${still}")`); node.style.setProperty('--gif', `url("${gif}")`);
+      node.classList.add('photo', 'gifav');
+      return;
+    }
+    node.classList.remove('gifav'); node.style.removeProperty('--still'); node.style.removeProperty('--gif');
+    if (photo) { node.textContent = ''; node.style.background = `center / cover no-repeat url("${photo}")`; node.classList.add('photo'); }
+    else { node.textContent = initial(name); node.style.background = colorFor(name); node.classList.remove('photo'); }
+  }
+
+  function renderAvatarUI() {
+    const nm = (el.name.value || prefs.name || '').trim() || '?';
+    paintAvatar(el.avatarPrev, nm, S.avatar, selfGif());
+    paintAvatar(el.lobbyAvatar, nm, S.avatar, selfGif());
+    el.btnAvatarClear.disabled = !S.avatar && !(ACCT && ACCT.gif);
+  }
+
+  function loadImage(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file), im = new Image();
+      im.onload = () => { URL.revokeObjectURL(url); resolve(im); };
+      im.onerror = () => { URL.revokeObjectURL(url); reject(new Error('imagem')); };
+      im.src = url;
+    });
+  }
+
+  async function avatarFromFile(file) {
+    if (!file) return;
+    if (!/^image\//.test(file.type || '') && !/\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(file.name || '')) return toast('Escolha um arquivo de imagem (JPG, PNG, WebP…).');
+    if (file.size > 20 * 1024 * 1024) return toast('Essa imagem é grande demais. Escolha uma de até 20 MB.');
+    const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name || '');
+    let sentGif = false;
+    if (isGif && ACCT) {
+      if (file.size > 500 * 1024) return toast('Esse GIF é pesado demais. Escolha um de até 500 KB (e até 512 pixels).');
+      try {
+        const base = apiBase(); if (!base) throw new Error('sem-servidor');
+        const r = await fetch(`${base}/api/conta/avatar`, { method: 'POST', headers: { authorization: `Bearer ${ACCT.token}`, 'content-type': 'image/gif' }, body: file });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) return toast(j.err === 'gif-grande' ? 'Esse GIF é grande demais (até 500 KB e 512 pixels de lado).' : j.err === 'muitas-tentativas' ? 'Calma: espere uns segundos e tente de novo.' : j.err === 'sessao-invalida' ? 'Sua sessão expirou. Entre na conta de novo.' : 'O servidor não aceitou esse GIF.');
+        setAcct({ ...ACCT, gif: j.gif }); sentGif = true;
+      } catch { return toast('Não consegui enviar o GIF ao servidor.'); }
+    }
+    let img = null;
+    try { img = await createImageBitmap(file); } catch { /* tenta pelo jeito antigo */ }
+    if (!img) { try { img = await loadImage(file); } catch { return toast('Não consegui abrir essa imagem. Tente um JPG ou PNG.'); } }
+    const w = img.width || img.naturalWidth, h = img.height || img.naturalHeight;
+    if (!w || !h) return toast('Não consegui abrir essa imagem. Tente um JPG ou PNG.');
+    const side = Math.min(w, h), sx = (w - side) / 2, sy = (h - side) / 2;
+    let data = '';
+    for (const [px, q] of [[160, 0.82], [160, 0.6], [128, 0.6], [96, 0.5]]) {
+      const cv = document.createElement('canvas'); cv.width = cv.height = px;
+      const g = cv.getContext('2d');
+      g.fillStyle = '#1b1830'; g.fillRect(0, 0, px, px); // fundo para imagens com transparência
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(img, sx, sy, side, side, 0, 0, px, px);
+      data = cv.toDataURL('image/jpeg', q);
+      if (okAvatar(data)) break;
+    }
+    if (img.close) try { img.close(); } catch { /* ok */ }
+    if (!okAvatar(data)) return toast('Não consegui reduzir essa imagem. Tente outra.');
+    setAvatar(data);
+    toast(sentGif ? 'GIF enviado! Ele se mexe quando você fala (parado, fica o primeiro quadro).' : isGif ? 'Sem conta, o GIF não anima: usei só o primeiro quadro.' : 'Foto atualizada.');
+  }
+
+  function setAvatar(data) {
+    S.avatar = data || '';
+    if (S.avatar) store.set('avatar', S.avatar); else { try { localStorage.removeItem('resenha.avatar'); } catch { /* ok */ } }
+    renderAvatarUI();
+    wsSend({ t: 'avatar', data: S.avatar });
+    syncTiles();
+  }
+
+  el.btnAvatarPick.addEventListener('click', () => el.fileAvatar.click());
+  el.lobbyAvatar.addEventListener('click', () => el.fileAvatar.click());
+  el.fileAvatar.addEventListener('change', () => { const f = el.fileAvatar.files && el.fileAvatar.files[0]; el.fileAvatar.value = ''; avatarFromFile(f); });
+  el.btnAvatarClear.addEventListener('click', async () => {
+    if (ACCT && ACCT.gif) { try { const r = await api('avatar-remover', {}); if (r.status === 200) setAcct({ ...ACCT, gif: 0 }); } catch { /* o servidor segue com o GIF; tenta de novo depois */ } }
+    setAvatar(''); toast('Foto removida.');
+  });
+  el.name.addEventListener('input', renderAvatarUI);
+
+  /* ------------------------------------------------------------------ volume por pessoa */
+  // Cada pessoa tem dois volumes: a voz (o bloco dela) e a transmissão (o bloco da tela dela). De 0 a 200%, salvo por nome.
+  // Até 100% usa o volume do próprio vídeo. Acima disso o som passa por um ganho do Web Audio (o vídeo só vai até 100%).
+  const VOL_MAX = 2;
+  const volKey = (name) => String(name || '').trim().toLowerCase();
+  const volEntry = (name) => (prefs.vols && prefs.vols[volKey(name)]) || {};
+  function volFor(name, what) {
+    const e = volEntry(name);
+    if (e[what === 'v' ? 'mv' : 'ms']) return 0;
+    const x = e[what];
+    return typeof x === 'number' && isFinite(x) ? Math.max(0, Math.min(VOL_MAX, x)) : 1;
+  }
+  function saveVol(name, patch) {
+    const k = volKey(name); if (!k) return;
+    if (!prefs.vols || typeof prefs.vols !== 'object') prefs.vols = {};
+    const e = Object.assign({}, prefs.vols[k], patch);
+    for (const f of ['v', 's']) if (e[f] === undefined || e[f] === 1) delete e[f];
+    for (const f of ['mv', 'ms']) if (!e[f]) delete e[f];
+    if (Object.keys(e).length) prefs.vols[k] = e; else delete prefs.vols[k];
+    savePrefs();
+  }
+
+  function setTileVol(t, vol) {
+    t.vol = vol;
+    const st = t.video.srcObject, tr = st && st.getAudioTracks ? st.getAudioTracks()[0] : null;
+    let routed = false;
+    if (vol > 1 || t.gain) {
+      const ctx = audioCtx();
+      if (ctx && tr) {
+        // Pega a faixa de áudio direto (createMediaStreamSource) e silencia o vídeo, que continua só mostrando a imagem.
+        // Não dá para usar createMediaElementSource aqui: com áudio de chamada ele sai mudo no Chromium (medido nos testes).
+        try {
+          if (!t.gain) { t.gain = ctx.createGain(); t.gain.connect(ctx.destination); }
+          if (t.srcTrack !== tr) {
+            if (t.mes) t.mes.disconnect();
+            t.mes = ctx.createMediaStreamSource(new MediaStream([tr])); t.mes.connect(t.gain); t.srcTrack = tr;
+          }
+          t.gain.gain.value = vol; routed = true;
+        } catch { /* sem Web Audio: cai no volume do próprio vídeo (até 100%) */ }
+      } else if (t.mes) { try { t.mes.disconnect(); } catch { /* ok */ } t.mes = null; t.srcTrack = null; }
+    }
+    t.video.muted = routed;
+    t.video.volume = routed ? 1 : Math.min(1, vol);
+  }
+  function applyVolumes() {
+    for (const p of S.peers.values()) {
+      const c = tiles.get(p.id); if (c) setTileVol(c, volFor(p.name, 'v'));
+      const s = tiles.get(`${p.id}:s`); if (s) setTileVol(s, volFor(p.name, 's'));
+    }
+  }
+
+  let volSig = '';
+  function volLine(p, what, title) {
+    const line = document.createElement('div'); line.className = 'vol-line';
+    const lab = document.createElement('span'); lab.className = 'vol-what'; lab.textContent = title;
+    const range = document.createElement('input'); range.type = 'range'; range.min = '0'; range.max = String(VOL_MAX * 100); range.step = '5';
+    const stored = volEntry(p.name)[what];
+    range.value = String(Math.round(Math.max(0, Math.min(VOL_MAX, typeof stored === 'number' ? stored : 1)) * 100));
+    range.dataset.vol = what; range.setAttribute('aria-label', `${title} de ${p.name}`);
+    const out = document.createElement('output'); out.textContent = `${range.value}%`;
+    const mute = document.createElement('label'); mute.className = 'vol-mute';
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.dataset.mute = what; cb.checked = !!volEntry(p.name)[what === 'v' ? 'mv' : 'ms'];
+    mute.append(cb, document.createTextNode(' Silenciar'));
+    range.addEventListener('input', () => { out.textContent = `${range.value}%`; saveVol(p.name, { [what]: Number(range.value) / 100 }); applyVolumes(); });
+    range.addEventListener('dblclick', () => { range.value = '100'; range.dispatchEvent(new Event('input')); });
+    cb.addEventListener('change', () => { saveVol(p.name, { [what === 'v' ? 'mv' : 'ms']: cb.checked }); applyVolumes(); });
+    line.append(lab, range, out, mute);
+    return line;
+  }
+  function renderVolumes(force) {
+    const people = [...S.peers.values()].sort((a, b) => a.name.localeCompare(b.name));
+    el.volEmpty.hidden = people.length > 0;
+    const sigNow = people.map((p) => `${p.id}|${p.name}|${bdgSig(p.badges)}|${p.acct ? 1 : 0}|${p.state.screen ? 1 : 0}|${p.avatar ? p.avatar.length : 0}|${peerGif(p)}${stills.get(peerGif(p)) ? '*' : ''}`).join('\n');
+    if (!force && sigNow === volSig) return;
+    volSig = sigNow; el.volList.textContent = '';
+    for (const p of people) {
+      const row = document.createElement('div'); row.className = 'vol-person'; row.dataset.id = p.id;
+      const head = document.createElement('div'); head.className = 'vol-head';
+      const av = document.createElement('span'); av.className = 'pa'; paintAvatar(av, p.name, p.avatar, peerGif(p));
+      const nm = document.createElement('strong'); setLabel(nm, p.name, p.badges); nm.toggleAttribute('data-guest', !p.acct);
+      head.append(av, nm); row.appendChild(head);
+      row.appendChild(volLine(p, 'v', 'Voz'));
+      if (p.state.screen) row.appendChild(volLine(p, 's', 'Transmissão'));
+      el.volList.appendChild(row);
+    }
+  }
+  function openVolumes(personId) {
+    renderVolumes(true);
+    if (typeof el.volDlg.showModal === 'function' && !el.volDlg.open) el.volDlg.showModal();
+    const row = personId && el.volList.querySelector(`.vol-person[data-id="${personId}"]`);
+    const f = row && row.querySelector('input[type=range]');
+    if (f) { try { row.scrollIntoView({ block: 'nearest' }); f.focus(); } catch { /* ok */ } }
+  }
+  el.bVol.addEventListener('click', () => openVolumes(null));
+
+  /* ------------------------------------------------------------------ tela cheia */
+  // Dois jeitos: de UM bloco (a transmissão ocupa tudo) ou do app inteiro (as barras viram sobreposição e somem sozinhas).
+  // No navegador é tela cheia de verdade. No app instalado (WebView2) o pedido da página só preenche a janela; se o
+  // instalador for o novo (que libera isso), a própria janela também vai para tela cheia. Sem suporte nenhum (iPhone),
+  // sobra o "modo cinema" em CSS, que cobre a janela inteira.
+  const FS = { kind: '', tile: null, native: false, win: false, timer: 0, focus: null };
+  const fsNode = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+
+  function fsAsk(node) {
+    const f = node.requestFullscreen || node.webkitRequestFullscreen;
+    if (!f) return Promise.resolve(false);
+    try { return Promise.resolve(f.call(node)).then(() => true, () => false); } catch { return Promise.resolve(false); }
+  }
+
+  // Os pedidos de entrar e sair da tela cheia vão ao navegador um de cada vez. Sem isso, sair e entrar de novo em seguida
+  // faz o pedido de saída (ainda a caminho) chegar depois do de entrada e derrubar a tela cheia nova.
+  let fsLine = Promise.resolve();
+  let fsBusy = 0;
+  const fsQueue = (fn) => {
+    fsBusy++;
+    const run = () => Promise.resolve().then(fn).catch(() => false).finally(() => { fsBusy--; });
+    fsLine = fsLine.then(run, run);
+    return fsLine;
+  };
+
+  // Janela do app (Tauri). Só funciona com o instalador novo; sem ele a chamada falha e segue só com o preenchimento da janela.
+  async function fsWindow(on) {
+    const ipc = window.__TAURI_INTERNALS__;
+    if (!ipc || typeof ipc.invoke !== 'function') return false;
+    try {
+      const meta = ipc.metadata && ipc.metadata.currentWindow;
+      await ipc.invoke('plugin:window|set_fullscreen', { label: (meta && meta.label) || 'main', value: on });
+      return true;
+    } catch { return false; }
+  }
+
+  function fsApply() {
+    const k = FS.kind;
+    const cl = document.body.classList;
+    cl.toggle('fs-on', !!k); cl.toggle('fs-app', k === 'app'); cl.toggle('fs-tile', k === 'tile');
+    tiles.forEach((t) => {
+      const on = k === 'tile' && t === FS.tile;
+      t.el.classList.toggle('fs-tile', on);
+      t.fsBtn.title = on ? 'Sair da tela cheia' : 'Tela cheia';
+      t.fsBtn.setAttribute('aria-label', t.fsBtn.title);
+      t.fsUse.setAttribute('href', on ? '#i-compress' : '#i-expand');
+    });
+    el.bFs.setAttribute('aria-pressed', String(!!k));
+    setBtn(el.bFs, k ? 'compress' : 'expand', k ? 'Sair da tela cheia' : 'Tela cheia do app (tecla F)', k ? 'on' : '');
+    el.bFsCams.hidden = k !== 'tile';
+    el.bFsCams.setAttribute('aria-pressed', String(!!prefs.fsSolo));
+    setBtn(el.bFsCams, prefs.fsSolo ? 'cam-off' : 'cam', prefs.fsSolo ? 'Mostrar as câmeras' : 'Só a transmissão (esconder as câmeras)', prefs.fsSolo ? 'on' : '');
+    if (!k) { clearTimeout(FS.timer); cl.remove('fs-idle'); }
+    syncTiles(); // refaz a grade (e quem aparece) para o modo atual
+  }
+
+  // As barras somem depois de uns segundos parado e voltam ao mexer o mouse ou tocar.
+  function fsPoke() {
+    if (!FS.kind) return;
+    document.body.classList.remove('fs-idle');
+    clearTimeout(FS.timer);
+    FS.timer = setTimeout(() => document.body.classList.add('fs-idle'), 2800);
+  }
+  ['pointermove', 'pointerdown', 'keydown', 'wheel'].forEach((ev) => document.addEventListener(ev, fsPoke, { passive: true }));
+
+  function fsExitNative() {
+    fsQueue(() => {
+      if (!fsNode()) return false;
+      const f = document.exitFullscreen || document.webkitExitFullscreen;
+      return f ? Promise.resolve(f.call(document)).then(() => true, () => false) : false;
+    });
+  }
+
+  // "tile": a transmissão fica grande e as câmeras ligadas ficam numa faixa ao lado. "app": o app inteiro, do jeito que está.
+  // Nos dois casos é a página toda que vai para tela cheia; as barras viram sobreposição e somem sozinhas.
+  function fsEnter(kind, tile) {
+    if (FS.kind) return;
+    FS.kind = kind; FS.tile = kind === 'tile' ? tile : null; FS.native = false; FS.win = false;
+    FS.focus = S.focus;
+    if (kind === 'tile') S.focus = tile.key;
+    fsApply(); fsPoke();
+    // O navegador demora um pouco para confirmar. Se a pessoa já saiu nesse meio tempo, desfaz a tela cheia que chegou atrasada.
+    fsQueue(() => (FS.kind ? fsAsk(document.documentElement) : false)).then((ok) => {
+      if (!ok) return;
+      if (FS.kind) FS.native = !!fsNode(); else fsExitNative();
+    });
+    fsWindow(true).then((ok) => { if (!ok) return; if (FS.kind) FS.win = true; else fsWindow(false); });
+  }
+
+  function fsLeave() {
+    if (!FS.kind) return;
+    const hadWin = FS.win, was = FS.kind, foc = FS.focus;
+    FS.kind = ''; FS.tile = null; FS.native = false; FS.win = false; FS.focus = null;
+    if (was === 'tile') S.focus = foc === undefined ? null : foc;
+    fsExitNative();
+    if (hadWin) fsWindow(false);
+    fsApply();
+  }
+
+  const fsCanTile = (t) => !!t && tiles.get(t.key) === t && !t.el.classList.contains('novideo') && !t.el.classList.contains('idle-hidden');
+  function fsToggleTile(t) {
+    if (FS.kind === 'tile') { if (t === FS.tile) fsLeave(); return; }
+    if (FS.kind || !fsCanTile(t)) return;
+    fsEnter('tile', t);
+  }
+  function fsToggleApp() { if (FS.kind) fsLeave(); else fsEnter('app'); }
+  function fsToggleCams() { prefs.fsSolo = !prefs.fsSolo; savePrefs(); fsApply(); }
+
+  // Tecla F: a transmissão que você está assistindo ocupa a tela; sem transmissão, é o app inteiro.
+  function fsSmart() {
+    if (FS.kind) return fsLeave();
+    const fk = focusKey(), foc = fk && tiles.get(fk);
+    const list = [...tiles.values()].filter((t) => t.kind === 'screen' && fsCanTile(t));
+    const pick = (foc && foc.kind === 'screen' && fsCanTile(foc)) ? foc : (list.find((t) => t.key !== 'me:s') || list[0]);
+    if (pick) fsEnter('tile', pick); else fsEnter('app');
+  }
+
+  // Esc no navegador/app já sai sozinho da tela cheia de verdade; aqui só cobre o modo em CSS.
+  function onFsChange() {
+    if (FS.kind && FS.native && !fsNode() && !fsBusy) fsLeave();
+  }
+  document.addEventListener('fullscreenchange', onFsChange);
+  document.addEventListener('webkitfullscreenchange', onFsChange);
+  document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || document.querySelector('dialog[open]')) return;
+    if (e.key === 'Escape' && FS.kind && !fsNode()) { fsLeave(); return; }
+    if ((e.key === 'f' || e.key === 'F') && !e.repeat && !el.room.hidden) {
+      const a = document.activeElement, tag = a && a.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (a && a.isContentEditable)) return;
+      e.preventDefault(); fsSmart();
+    }
+  });
 
   /* ------------------------------------------------- diagnóstico da conexão */
   const last = new Map();      // amostra anterior de cada vídeo, para calcular taxas por segundo
@@ -1145,7 +1619,7 @@
 
   /* ---------------------------------------------------------------- entrar / sair */
   async function startJoin(code) {
-    prefs.name = el.name.value.trim().slice(0, 24) || 'Amigo';
+    if (!ACCT) prefs.name = el.name.value.trim().slice(0, 24) || 'Amigo';
     prefs.server = el.server.value.trim();
     savePrefs();
     if (!wsURL()) {
@@ -1155,7 +1629,7 @@
     }
     el.lobbyErr.textContent = '';
     el.joinBtn.disabled = el.createBtn.disabled = true;
-    S.leaving = false; S.name = prefs.name; S.room = code; S.id = null; S.welcomed = false; S.retry = 0;
+    S.leaving = false; S.name = ACCT ? ACCT.name : prefs.name; S.room = code; S.id = null; S.welcomed = false; S.retry = 0;
     audioCtx();                 // libera o áudio dentro do clique
     await initMic();
     el.lobby.hidden = true; el.room.hidden = false;
@@ -1164,6 +1638,7 @@
   }
 
   function leave(msg) {
+    fsLeave();
     S.leaving = true;
     clearTimeout(S.retryTimer);
     wsSend({ t: 'leave' });
@@ -1202,12 +1677,17 @@
   el.selShareType.addEventListener('change', () => { prefs.shareType = el.selShareType.value; savePrefs(); el.shareHint.textContent = SHARE_HINT[prefs.shareType] || ''; });
   el.selShareQ.addEventListener('change', () => { prefs.scrQ = el.selShareQ.value; el.selScrQ.value = prefs.scrQ; savePrefs(); });
   el.btnShareCancel.addEventListener('click', () => el.shareDlg.close());
-  el.btnShareGo.addEventListener('click', () => { prefs.shareType = el.selShareType.value; prefs.scrQ = el.selShareQ.value; el.selScrQ.value = prefs.scrQ; savePrefs(); el.shareDlg.close(); startShare(); });
+  el.btnGameGo.addEventListener('click', () => { el.gameDlg.close(); pickGameAudio(); }); // o clique é o gesto que o navegador exige
+  el.btnGameSkip.addEventListener('click', () => { el.gameDlg.close(); toast('Sua tela está no ar, sem som.', 5000); });
+  el.selShareCursor.addEventListener('change', () => { prefs.shareCursor = el.selShareCursor.value; savePrefs(); });
+  el.btnShareGo.addEventListener('click', () => { prefs.shareType = el.selShareType.value; prefs.scrQ = el.selShareQ.value; prefs.shareCursor = el.selShareCursor.value; el.selScrQ.value = prefs.scrQ; savePrefs(); el.shareDlg.close(); startShare(); });
   el.chkAuto.addEventListener('change', () => {
     prefs.autoWatch = el.chkAuto.checked; savePrefs();
     if (prefs.autoWatch) S.peers.forEach((p) => { if (p.state.screen && !p.watching) setWatching(p, true); });
   });
   el.bChat.addEventListener('click', () => toggleChat());
+  el.bFs.addEventListener('click', fsToggleApp);
+  el.bFsCams.addEventListener('click', fsToggleCams);
   el.bLeave.addEventListener('click', () => leave());
   el.bSet.addEventListener('click', async () => { await fillDevices(); el.settings.showModal(); });
 
@@ -1236,6 +1716,7 @@
   el.selSpk.addEventListener('change', () => {
     prefs.spk = el.selSpk.value; savePrefs();
     tiles.forEach((t) => t.video.setSinkId && t.video.setSinkId(prefs.spk).catch(() => {}));
+    if (actx && actx.setSinkId) actx.setSinkId(prefs.spk).catch(() => {}); // o som aumentado (acima de 100%) sai pelo contexto de áudio
   });
   el.selCamQ.addEventListener('change', async () => { prefs.camQ = el.selCamQ.value; savePrefs(); if (L.cam) { await setCam(false); await setCam(true); } tuneAll(); });
   el.selScrQ.addEventListener('change', () => { prefs.scrQ = el.selScrQ.value; savePrefs(); tuneAll(); });
@@ -1272,12 +1753,99 @@
   window.addEventListener('pagehide', () => { if (!S.leaving) wsSend({ t: 'leave' }); });
 
   /* ----------------------------------------------------------------- início */
-  el.name.value = prefs.name;
+  renderAcct();
   el.server.value = prefs.server;
   const fromHash = cleanCode(location.hash.slice(1));
   if (fromHash) el.code.value = fromHash;
   el.adv.open = isApp && !prefs.server && !CFG.server;
   renderControls();
+
+
+  /* ------------------------------------------------------------------ conta */
+  // Quem tem conta entra com o nome da conta (ninguém mais pode usar esse nome); quem não tem entra como convidado, com uma marca.
+  function apiBase() { const w = wsURL(); return w ? w.replace(/^ws/i, 'http').replace(/\/ws$/, '') : ''; }
+  async function api(path, body, method) {
+    const base = apiBase();
+    if (!base) throw new Error('sem-servidor');
+    const h = { 'content-type': 'application/json' };
+    if (ACCT) h.authorization = `Bearer ${ACCT.token}`;
+    const r = await fetch(`${base}/api/conta/${path}`, { method: method || (body ? 'POST' : 'GET'), headers: h, body: body ? JSON.stringify(body) : undefined });
+    let j = {}; try { j = await r.json(); } catch { /* vazio */ }
+    j.status = r.status;
+    return j;
+  }
+  function setAcct(a) {
+    ACCT = a; HELD = null;
+    try { if (a) localStorage.setItem('resenha.acct', JSON.stringify(a)); else localStorage.removeItem('resenha.acct'); } catch { /* ok */ }
+    renderAcct();
+  }
+  function renderAcct() {
+    el.acctChip.hidden = !ACCT;
+    if (ACCT) el.acctChipName.textContent = `${ACCT.name} (@${ACCT.user})`;
+    el.name.readOnly = !!ACCT;
+    el.name.value = ACCT ? ACCT.name : prefs.name;
+    el.landAcctKicker.textContent = ACCT ? 'Sua conta' : 'Com cadastro';
+    el.landAcctText.textContent = ACCT ? `Entrar como ${ACCT.name}.` : 'Seu nome só seu, ninguém se passa por você. Foto animada e insígnias vêm a seguir.';
+    el.landAcctGo.textContent = ACCT ? 'Entrar →' : 'Entrar ou criar conta →';
+    renderAvatarUI();
+  }
+  const ACERR = { 'usuario-invalido': 'O usuário precisa ter de 3 a 20 letras minúsculas, números, ponto, traço ou _.', 'usuario-reservado': 'Esse usuário não pode ser usado.', 'usuario-existe': 'Esse usuário já existe.', 'senha-fraca': 'A senha precisa ter pelo menos 8 caracteres.', 'nome-em-uso': 'Esse nome na sala já é de outra conta.', 'login-invalido': 'Usuário ou senha incorretos.', 'muitas-tentativas': 'Muitas tentativas. Espere uns minutos e tente de novo.', 'registro-fechado': 'O cadastro está fechado. Peça a sua conta a quem cuida do servidor.', 'codigo-invalido': 'Código errado, já usado ou vencido. Peça outro ao Ponkan (/conta codigo).', 'contas-desligadas': 'Este servidor não tem contas ligadas.' };
+  let acctMode = 'login';
+  function setAcctMode(m) {
+    acctMode = m;
+    const n = m === 'new', c = m === 'code';
+    el.tabLogin.classList.toggle('on', m === 'login'); el.tabNew.classList.toggle('on', n); el.tabCode.classList.toggle('on', c);
+    el.tabLogin.setAttribute('aria-selected', String(m === 'login')); el.tabNew.setAttribute('aria-selected', String(n)); el.tabCode.setAttribute('aria-selected', String(c));
+    el.acctTitle.textContent = n ? 'Criar conta' : c ? 'Escolher a senha' : 'Entrar na conta';
+    el.acGo.textContent = n ? 'Criar conta' : c ? 'Salvar senha e entrar' : 'Entrar';
+    el.acUserHint.hidden = el.acNameBox.hidden = !n; el.acPassHint.hidden = !(n || c); el.acCodeBox.hidden = !c;
+    el.acPassLbl.textContent = c ? 'Nova senha' : 'Senha';
+    el.acPass.autocomplete = (n || c) ? 'new-password' : 'current-password';
+    el.acErr.textContent = '';
+  }
+  function openAcct() { setAcctMode('login'); el.acUser.value = ''; el.acPass.value = ''; el.acName.value = ''; el.acCode.value = ''; el.acErr.textContent = ''; el.acctDlg.showModal(); el.acUser.focus(); }
+  el.tabLogin.addEventListener('click', () => setAcctMode('login'));
+  el.tabNew.addEventListener('click', () => setAcctMode('new'));
+  el.tabCode.addEventListener('click', () => setAcctMode('code'));
+  el.acCancel.addEventListener('click', () => el.acctDlg.close());
+  el.acctForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (el.acGo.disabled) return;
+    el.acGo.disabled = true; el.acErr.textContent = '';
+    const keep = ACCT; ACCT = null; // o cadastro/login não manda a sessão antiga
+    try {
+      const body = { user: el.acUser.value.trim(), pass: el.acPass.value, name: el.acName.value.trim(), code: el.acCode.value.trim() };
+      const r = await api(acctMode === 'new' ? 'registrar' : acctMode === 'code' ? 'ativar' : 'entrar', body);
+      if (r.token && r.me) {
+        setAcct({ token: r.token, user: r.me.user, name: r.me.name, id: r.me.id, gif: r.me.gif || 0, badges: okBadges(r.me.badges) });
+        el.acctDlg.close();
+        accountEnter();
+      } else { ACCT = keep; el.acErr.textContent = ACERR[r.err] || 'Não deu certo. Tente de novo.'; }
+    } catch (e) { ACCT = keep; el.acErr.textContent = e && e.message === 'sem-servidor' ? 'Digite o endereço do servidor (em “Servidor”, na tela de entrada) antes de usar a conta.' : 'Não consegui falar com o servidor.'; }
+    el.acGo.disabled = false;
+  });
+  el.acctOut.addEventListener('click', () => { const t = ACCT && ACCT.token; api('sair', {}).catch(() => {}); setAcct(null); if (!t) return; toast('Você saiu da conta.'); });
+  // confere se a sessão guardada ainda vale (se o servidor estiver fora do ar, mantém: a entrada confere de novo)
+  if (ACCT && apiBase()) api('eu').then((r) => { if (r.status === 401) { setAcct(null); toast('Sua sessão expirou. Entre na conta de novo.'); } else if (r.me) { setAcct({ token: ACCT.token, user: r.me.user, name: r.me.name, id: r.me.id, gif: r.me.gif || 0, badges: okBadges(r.me.badges) }); } }).catch(() => {});
+
+  // ---------- tela inicial ----------
+  // Aparece ao abrir o app. Não aparece para quem chega por um link de convite (o código já vem preenchido).
+  const landingOff = (() => { try { return localStorage.getItem('resenha.landing') === 'off'; } catch { return false; } })();
+  function landingEnter() { el.landing.hidden = true; el.landing.classList.remove('go-b'); el.landing.classList.remove('go-a'); el.lobby.inert = false; (el.name.value ? el.code : el.name).focus(); }
+  function landingShow() { if (HELD && !ACCT) { ACCT = HELD; renderAcct(); } HELD = null; el.landing.hidden = false; el.lobby.inert = true; el.landGuest.focus(); }
+  el.landGuest.addEventListener('click', () => {
+    if (ACCT) { HELD = ACCT; ACCT = null; renderAcct(); } // “Entrar rápido” é sem conta: a conta fica guardada e volta ao voltar para o início
+
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return landingEnter();
+    el.landing.classList.add('go-a'); setTimeout(landingEnter, 380); // a metade escolhida toma a tela e some
+  });
+  function accountEnter() {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return landingEnter();
+    el.landing.classList.add('go-b'); setTimeout(() => { landingEnter(); el.landing.classList.remove('go-b'); }, 380);
+  }
+  el.landAccount.addEventListener('click', () => (ACCT ? accountEnter() : openAcct()));
+  el.lobbyBack.addEventListener('click', landingShow);
+  if (landingOff || fromHash) el.landing.hidden = true; else el.lobby.inert = true;
 
   // gancho para testes automatizados
   setStatsOn(!!prefs.stats);

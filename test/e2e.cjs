@@ -11,6 +11,20 @@ const fs = require('fs');
 
 const PORT = 8800 + Math.floor(Math.random() * 100);
 const BASE = `http://127.0.0.1:${PORT}`;
+// Os testes antigos preenchem a entrada direto: nos contextos deles a tela inicial já vem dispensada. Os testes dela usam rawContext.
+{
+  const pw = (() => { try { return require('playwright'); } catch { return null; } })();
+  if (pw) {
+    const launch = pw.chromium.launch.bind(pw.chromium);
+    pw.chromium.launch = async (...a) => {
+      const b = await launch(...a);
+      const nc = b.newContext.bind(b);
+      b.rawContext = nc;
+      b.newContext = async (o) => { const c = await nc(o); await c.addInitScript(() => { try { localStorage.setItem('resenha.landing', 'off'); } catch { /* ok */ } }); return c; };
+      return b;
+    };
+  }
+}
 const SHOTS = process.env.SHOTS || '';
 let pass = 0, fail = 0;
 const failures = [];
@@ -23,11 +37,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* ---------------------------------------------------------------- servidor */
 function startServer(extraEnv = {}, port = PORT, quiet = false) {
-  const p = spawn('node', [path.join(__dirname, '..', 'server', 'server.js')], {
-    env: { ...process.env, PORT: String(port), ICE_SERVERS: '[]', GRACE_MS: '3000', ...extraEnv },
+  const dataDir = extraEnv.DATA_DIR || fs.mkdtempSync(path.join(require('os').tmpdir(), 'resenha-db-'));
+  const p = spawn('node', ['--disable-warning=ExperimentalWarning', path.join(__dirname, '..', 'server', 'server.js')], {
+    env: { ...process.env, PORT: String(port), ICE_SERVERS: '[]', GRACE_MS: '3000', DATA_DIR: dataDir, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  p.logs = '';
+  p.logs = ''; p.dataDir = dataDir;
   return new Promise((resolve, reject) => {
     p.stdout.on('data', (d) => { p.logs += d; if (String(d).includes('no ar')) resolve(p); });
     p.stderr.on('data', (d) => { p.logs += d; if (!quiet) process.stderr.write(d); });
@@ -36,7 +51,7 @@ function startServer(extraEnv = {}, port = PORT, quiet = false) {
   });
 }
 
-function raw(room, name, id, port = PORT) {
+function raw(room, name, id, port = PORT, extra = {}) {
   return new Promise((resolve) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     const c = { ws, msgs: [], waiters: [], closed: false };
@@ -48,7 +63,7 @@ function raw(room, name, id, port = PORT) {
       c.waiters.push((m) => { if (pred(m)) { clearTimeout(to); res(m); return true; } return false; });
     });
     c.send = (o) => ws.send(JSON.stringify(o));
-    ws.onopen = () => { c.send({ t: 'join', room, name, id }); resolve(c); };
+    ws.onopen = () => { c.send({ t: 'join', room, name, id, ...extra }); resolve(c); };
   });
 }
 
@@ -261,6 +276,7 @@ function stubScreen() {
   // Simula o seletor de tela (que não existe sem interface): canvas animado + tom de áudio.
   navigator.mediaDevices.getDisplayMedia = async (opts) => {
     window.__asked = JSON.stringify(opts);
+    (window.__askedAll = window.__askedAll || []).push(JSON.parse(JSON.stringify(opts || {})));
     if (window.__reject) { const [n, m] = window.__reject; throw new DOMException(m, n); } // simula falhas do sistema
     const cv = document.createElement('canvas'); cv.width = 1280; cv.height = 720;
     const g = cv.getContext('2d'); let x = 0;
@@ -269,11 +285,16 @@ function stubScreen() {
     const ctx = new AudioContext(); const osc = ctx.createOscillator(); osc.frequency.value = 440;
     const dst = ctx.createMediaStreamDestination(); osc.connect(dst); osc.start();
     const vt = vs.getVideoTracks()[0];
+    const at = dst.stream.getAudioTracks()[0];
+    // Como o Chrome novo: se pediram restrictOwnAudio e ele sabe fazer, a faixa de áudio informa isso nas configurações
+    if (opts && opts.audio && opts.audio.restrictOwnAudio === true && !window.__ignoreOwn) { const ga = at.getSettings.bind(at); at.getSettings = () => ({ ...ga(), restrictOwnAudio: true }); }
     if (window.__muted) Object.defineProperty(vt, 'muted', { get: () => true });
-    // Mesmo que o navegador mostrasse a tela inteira, janela ou aba: window.__surface escolhe (padrão: janela)
-    if (window.__surface !== null) { const surf = window.__surface === undefined ? 'window' : window.__surface; const gs = vt.getSettings.bind(vt); vt.getSettings = () => ({ ...gs(), displaySurface: surf }); }
-    return new MediaStream(opts && opts.audio === false ? [vt] : [vt, dst.stream.getAudioTracks()[0]]); // sem áudio pedido, o navegador não entrega
+    // O que o navegador devolve: por padrão o tipo pedido (janela, aba ou tela inteira); window.__surface força outro (null = não informa)
+    if (window.__surface !== null) { const surf = window.__surface === undefined ? ((opts && opts.video && opts.video.displaySurface) || 'window') : window.__surface; const gs = vt.getSettings.bind(vt); vt.getSettings = () => ({ ...gs(), displaySurface: surf }); }
+    return new MediaStream(opts && opts.audio === false ? [vt] : [vt, at]); // sem áudio pedido, o navegador não entrega
   };
+  const sc0 = navigator.mediaDevices.getSupportedConstraints.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getSupportedConstraints = () => ({ ...sc0(), restrictOwnAudio: window.__noRestrict ? undefined : true });
 }
 
 // Liga/desliga a transmissão como a pessoa faria: botão -> janela de escolha -> "Transmitir".
@@ -284,7 +305,7 @@ async function toggleShare(p) {
 // Sem 'manual', o amigo assiste sozinho (preferência "assistir automaticamente"); com 'manual', só ao clicar em "Assistir".
 const seedAuto = () => () => { try { const k = 'resenha.prefs'; const v = JSON.parse(localStorage.getItem(k) || '{}'); if (v.autoWatch === undefined) { v.autoWatch = true; localStorage.setItem(k, JSON.stringify(v)); } } catch { /* ok */ } };
 
-async function openPeer(browser, name, code, manual = false, extra = null, init = null) {
+async function openPeer(browser, name, code, manual = false, extra = null, init = null, beforeJoin = null) {
   const ctx = await browser.newContext({ permissions: ['camera', 'microphone', 'clipboard-read', 'clipboard-write'], viewport: { width: 1100, height: 700 } });
   await ctx.addInitScript(stubScreen);
   if (!manual) await ctx.addInitScript(seedAuto());
@@ -295,6 +316,7 @@ async function openPeer(browser, name, code, manual = false, extra = null, init 
   page.on('pageerror', (e) => errors.push(String(e)));
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   await page.goto(BASE + '/');
+  if (beforeJoin) await beforeJoin(page);
   await page.fill('#name', name);
   await page.fill('#code', code);
   await page.click('#joinBtn');
@@ -378,7 +400,7 @@ async function browserTests() {
   check(asked.windowAudio === 'window' && asked.systemAudio === 'exclude' && asked.video.displaySurface === 'window', 'a tela pede ao navegador só o áudio da janela (windowAudio) e nenhum som do sistema (systemAudio)', JSON.stringify(asked));
   check(await A.page.evaluate(() => !!window.__resenha.L.scrA && window.__resenha.L.scrV.getSettings().displaySurface === 'window'), 'janela escolhida: o som dela é mantido');
   await toggleShare(A.page); await sleep(500);
-  for (const [surface, aud, txt] of [['monitor', false, /tela inteira.*não é compartilhado/], ['browser', true, null], [undefined, false, /não consegui confirmar/]]) {
+  for (const [surface, aud, txt] of [['monitor', false, /daria eco/], ['browser', true, null], [undefined, false, /não consegui confirmar/]]) {
     await A.page.evaluate((s) => { window.__surface = s === undefined ? null : s; document.getElementById('toast').hidden = true; }, surface === undefined ? null : surface);
     await toggleShare(A.page); await sleep(600);
     const r = await A.page.evaluate(() => ({ live: !!window.__resenha.L.scrV, audio: !!window.__resenha.L.scrA, tx: !!window.__resenha.S.peers.values().next().value.pc.getTransceivers()[3].sender.track, toast: document.getElementById('toast').hidden ? '' : document.getElementById('toast').textContent }));
@@ -738,7 +760,7 @@ async function watchTests() {
     // janela de escolha: abre, tem as 3 opções, cancelar não transmite
     await A.page.click('#bScr');
     check(await dlg(A.page), 'ao clicar em compartilhar, abre a janela de escolha em vez de já capturar');
-    check(await A.page.evaluate(() => [...document.getElementById('selShareType').options].map((o) => o.value).join()) === 'window,window-silent,browser,monitor', 'a janela oferece: janela, janela sem som, aba e tela inteira');
+    check(await A.page.evaluate(() => [...document.getElementById('selShareType').options].map((o) => o.value).join()) === 'window,browser,monitor-game,monitor', 'a janela oferece: janela, aba, tela inteira + som do jogo e tela inteira com todo o som (a opção sem som saiu)');
     check(await A.page.evaluate(() => document.getElementById('shareHint').textContent.length > 10), 'a janela explica como fica o som da opção escolhida');
     await shot(A.page, '7b-janela-transmitir');
     await A.page.click('#btnShareCancel');
@@ -770,22 +792,107 @@ async function watchTests() {
     check(await A.page.evaluate(async () => /último erro: .*TypeError · algo estranho/.test(await window.__resenha.buildDiag())), 'o último erro de transmissão vai no diagnóstico');
     await A.page.evaluate(() => { window.__reject = null; });
 
-    // tela inteira: sem pedir som, e o app lembra a escolha
-    await A.page.click('#bScr'); await A.page.selectOption('#selShareType', 'monitor'); await A.page.selectOption('#selShareQ', 'alta'); await A.page.click('#btnShareGo');
+    // tela inteira: com o som do computador (sem as vozes da Resenha), e o app lembra a escolha
+    await A.page.click('#bScr'); await A.page.selectOption('#selShareType', 'monitor'); await A.page.selectOption('#selShareQ', 'alta');
+    check(await A.page.evaluate(() => /áudio do sistema/.test(document.getElementById('shareHint').textContent)), 'tela inteira: a dica explica o som do computador e a caixa do sistema');
+    await A.page.click('#btnShareGo');
     check(await until(A.page, () => !!window.__resenha.L.scrV, null, 5000), 'tela inteira: transmissão começa');
     let o = await asked();
-    check(o.audio === false && o.video.displaySurface === 'monitor' && o.video.frameRate.max === 60, 'tela inteira: não pede som e pede 60 fps', JSON.stringify(o));
+    check(o.video.displaySurface === 'monitor' && o.video.frameRate.max === 60 && o.systemAudio === 'include' && o.windowAudio === undefined && o.monitorTypeSurfaces === undefined && o.audio && o.audio.restrictOwnAudio === true, 'tela inteira: pede o som do sistema SEM o som da própria Resenha (restrictOwnAudio) e 60 fps', JSON.stringify(o));
     check(await A.page.evaluate(() => window.__resenha.prefs.scrQ === 'alta' && window.__resenha.prefs.shareType === 'monitor'), 'o app lembra o tipo e a qualidade escolhidos');
-    check(await A.page.evaluate(() => !document.getElementById('toast') || document.getElementById('toast').hidden || !/sem som/.test(document.getElementById('toast').textContent)), 'tela inteira escolhida de propósito: sem aviso de erro');
+    check(await A.page.evaluate(() => !!window.__resenha.L.scrA && window.__resenha.L.scrV.getSettings().displaySurface === 'monitor'), 'tela inteira: o som do computador é mantido');
+    check(await A.page.evaluate(() => !!window.__resenha.S.peers.values().next().value.pc.getTransceivers()[3].sender.track), 'tela inteira: o som sai para os amigos');
+    check((await growing(C.page, A.id, 3, 1500)).ok, 'tela inteira: a Carla recebe o som da tela');
+    check(await A.page.evaluate(() => !document.getElementById('toast') || document.getElementById('toast').hidden || !/sem som/.test(document.getElementById('toast').textContent)), 'tela inteira com som: sem aviso de erro');
     await toggleShare(A.page); await sleep(300);
 
-    // janela sem som: não pede áudio algum (evita a trava de áudio em janelas de navegador)
-    await A.page.click('#bScr'); await A.page.selectOption('#selShareType', 'window-silent'); await A.page.click('#btnShareGo');
-    check(await until(A.page, () => !!window.__resenha.L.scrV, null, 5000), 'janela sem som: transmissão começa');
+    // tela inteira, mas o navegador não sabe tirar o som da Resenha: não pede som (evita eco) e explica
+    await A.page.evaluate(() => { window.__noRestrict = true; document.getElementById('toast').hidden = true; });
+    await toggleShare(A.page);
+    check(await until(A.page, () => !!window.__resenha.L.scrV, null, 5000), 'tela inteira sem filtro: a imagem sai mesmo assim');
     o = await asked();
-    check(o.audio === false && o.windowAudio === undefined && o.video.displaySurface === 'window' && o.monitorTypeSurfaces === 'exclude', 'janela sem som: pede janela e nenhum áudio', JSON.stringify(o));
-    check(await A.page.evaluate(() => !window.__resenha.L.scrA), 'janela sem som: nenhum áudio é enviado');
+    check(o.audio === false && o.video.displaySurface === 'monitor', 'tela inteira sem restrictOwnAudio: não pede som algum', JSON.stringify(o));
+    check(await A.page.evaluate(() => !window.__resenha.L.scrA), 'tela inteira sem filtro: nenhum áudio é enviado');
+    check(await until(A.page, () => /daria eco/.test(document.getElementById('toast').textContent) && !document.getElementById('toast').hidden, null, 3000), 'tela inteira sem filtro: o app explica por que está sem som');
     await toggleShare(A.page); await sleep(300);
+    await A.page.evaluate(() => { window.__noRestrict = false; });
+
+    // o navegador aceita o pedido mas não confirma o filtro nas configurações: som descartado
+    await A.page.evaluate(() => { window.__ignoreOwn = true; document.getElementById('toast').hidden = true; });
+    await toggleShare(A.page);
+    check(await until(A.page, () => !!window.__resenha.L.scrV, null, 5000), 'tela inteira, filtro não confirmado: a imagem sai');
+    check(await A.page.evaluate(() => !window.__resenha.L.scrA && !window.__resenha.S.peers.values().next().value.pc.getTransceivers()[3].sender.track), 'tela inteira, filtro não confirmado: o som é descartado (nada sai para os amigos)');
+    check(await until(A.page, () => /daria eco/.test(document.getElementById('toast').textContent) && !document.getElementById('toast').hidden, null, 3000), 'tela inteira, filtro não confirmado: o app explica');
+    await toggleShare(A.page); await sleep(300);
+    await A.page.evaluate(() => { window.__ignoreOwn = false; });
+
+    // o seletor do sistema não ofereceu som (caixa desmarcada): imagem sai e o aviso é outro
+    await A.page.evaluate(() => { const g = navigator.mediaDevices.getDisplayMedia; window.__gdm = g; navigator.mediaDevices.getDisplayMedia = async (op) => g({ ...op, audio: false }); document.getElementById('toast').hidden = true; });
+    await toggleShare(A.page);
+    check(await until(A.page, () => /não ofereceu o som do computador/.test(document.getElementById('toast').textContent) && !document.getElementById('toast').hidden, null, 4000), 'tela inteira com a caixa de áudio do sistema desmarcada: o app avisa');
+    await A.page.evaluate(() => { navigator.mediaDevices.getDisplayMedia = window.__gdm; });
+    await toggleShare(A.page); await sleep(300);
+
+    // tela inteira + som só de um jogo (sem Discord): dois passos
+    const startGame = async () => { await A.page.evaluate(() => { document.getElementById('toast').hidden = true; }); await A.page.click('#bScr'); await A.page.selectOption('#selShareType', 'monitor-game'); await A.page.click('#btnShareGo'); return until(A.page, () => !!window.__resenha.L.scrV && document.getElementById('gameDlg').open, null, 5000); };
+    const gameTx = () => A.page.evaluate(() => !!window.__resenha.S.peers.values().next().value.pc.getTransceivers()[3].sender.track);
+    await A.page.evaluate(() => { window.__askedAll = []; });
+    await A.page.click('#bScr'); await A.page.selectOption('#selShareType', 'monitor-game');
+    check(await A.page.evaluate(() => /Discord/.test(document.getElementById('shareHint').textContent)), 'tela inteira + som do jogo: a dica explica que o Discord fica de fora');
+    await A.page.click('#btnShareGo');
+    check(await until(A.page, () => !!window.__resenha.L.scrV && document.getElementById('gameDlg').open, null, 5000), 'tela inteira + som do jogo: a tela entra no ar e abre o 2º passo');
+    let all = await A.page.evaluate(() => window.__askedAll);
+    check(all.length === 1 && all[0].video.displaySurface === 'monitor' && all[0].audio === false && all[0].windowAudio === undefined && all[0].monitorTypeSurfaces === undefined, '1º passo: pede a tela inteira, sem som', JSON.stringify(all));
+    check(await A.page.evaluate(() => !window.__resenha.L.scrA && window.__resenha.L.scrV.getSettings().displaySurface === 'monitor') && !(await gameTx()), '1º passo: a tela está no ar, ainda sem som');
+    await A.page.click('#btnGameGo');
+    check(await until(A.page, () => !!window.__resenha.L.scrA, null, 5000), '2º passo: o som da janela escolhida chega');
+    all = await A.page.evaluate(() => window.__askedAll);
+    check(all.length === 2 && all[1].video.displaySurface === 'window' && all[1].video.frameRate.max === 1 && all[1].windowAudio === 'window' && all[1].systemAudio === 'exclude' && all[1].monitorTypeSurfaces === 'exclude', '2º passo: pede só uma janela, com o som dela, a 1 quadro por segundo e nenhum som do sistema', JSON.stringify(all[1]));
+    check(await gameTx() && await A.page.evaluate(() => window.__resenha.L.scrV.getSettings().displaySurface === 'monitor'), 'o som da janela sai para os amigos e a imagem continua sendo a tela inteira');
+    check((await growing(C.page, A.id, 3, 1500)).ok, 'a Carla recebe o som do jogo');
+    check(await A.page.evaluate(() => !!window.__resenha.L.scrAV && !document.getElementById('gameDlg').open), 'a captura da janela fica guardada (para o som continuar) e o 2º passo fecha');
+    await A.page.evaluate(() => { window.__resenha.L.scrA.dispatchEvent(new Event('ended')); }); // a janela do jogo fechou
+    check(await until(A.page, () => !window.__resenha.L.scrA && !!window.__resenha.L.scrV, null, 2000) && !(await gameTx()), 'se a janela do jogo fecha, o som para e a tela continua no ar');
+    await toggleShare(A.page); await sleep(300);
+    check(await A.page.evaluate(() => !window.__resenha.L.scrV && !window.__resenha.L.scrAV), 'parar a transmissão solta também a captura da janela do jogo');
+
+    // pular o 2º passo
+    check(await startGame(), 'pular: 2º passo abre');
+    await A.page.click('#btnGameSkip');
+    check(await A.page.evaluate(() => !document.getElementById('gameDlg').open && !!window.__resenha.L.scrV && !window.__resenha.L.scrA && /sem som/.test(document.getElementById('toast').textContent)), 'pular: segue no ar sem som e avisa');
+    await toggleShare(A.page); await sleep(300);
+
+    // no 2º passo escolheram uma tela: seria o som do computador inteiro (com o Discord): descartado
+    check(await startGame(), 'tela no 2º passo: 2º passo abre');
+    await A.page.evaluate(() => { window.__surface = 'monitor'; document.getElementById('toast').hidden = true; });
+    await A.page.click('#btnGameGo');
+    check(await until(A.page, () => /Discord/.test(document.getElementById('toast').textContent) && !document.getElementById('toast').hidden, null, 4000), 'tela no 2º passo: o app avisa que isso levaria o Discord');
+    check(await A.page.evaluate(() => !window.__resenha.L.scrA && !!window.__resenha.L.scrV) && !(await gameTx()), 'tela no 2º passo: o som é descartado e nada sai para os amigos');
+    await A.page.evaluate(() => { window.__surface = undefined; });
+    await toggleShare(A.page); await sleep(300);
+
+    // cancelou o seletor do 2º passo
+    check(await startGame(), 'cancelar: 2º passo abre');
+    await A.page.evaluate(() => { window.__reject = ['NotAllowedError', 'Permission denied']; document.getElementById('toast').hidden = true; });
+    await A.page.click('#btnGameGo');
+    check(await until(A.page, () => /não escolheu a janela do jogo/.test(document.getElementById('toast').textContent) && !document.getElementById('toast').hidden, null, 4000), 'cancelar o seletor do som: o app explica');
+    check(await A.page.evaluate(() => !!window.__resenha.L.scrV && !window.__resenha.L.scrA && !window.__resenha.S.sharePending), 'cancelar o seletor do som: a tela segue no ar');
+    await A.page.evaluate(() => { window.__reject = null; });
+    await toggleShare(A.page); await sleep(300);
+
+    // a tela acaba com o 2º passo aberto: ele fecha junto
+    check(await startGame(), 'fim da tela com o 2º passo aberto: abre');
+    await A.page.evaluate(() => { window.__resenha.L.scrV.dispatchEvent(new Event('ended')); });
+    check(await until(A.page, () => !window.__resenha.L.scrV && !document.getElementById('gameDlg').open, null, 2000), 'se a tela acaba, o 2º passo fecha sozinho');
+
+    // quem tinha “janela sem som” salva volta para “janela”
+    {
+      const L = await openPeer(browser, 'Legado', 'LEG' + Math.floor(Math.random() * 9000 + 1000), true, { shareType: 'window-silent' });
+      check(await L.page.evaluate(() => window.__resenha.prefs.shareType === 'window'), 'preferência antiga “janela sem som” vira “janela”');
+      await L.page.click('#bScr');
+      check(await L.page.evaluate(() => document.getElementById('selShareType').value === 'window'), 'a janela de escolha abre em “Uma janela”');
+      await L.ctx.close();
+    }
 
     // aba: não oferece a própria aba e mantém o som; janela: exclui telas inteiras
     await A.page.click('#bScr'); await A.page.selectOption('#selShareType', 'browser'); await A.page.click('#btnShareGo');
@@ -942,7 +1049,7 @@ async function featTests() {
     check(await vis(A, '.tile.cam') === 3, 'por padrão todos aparecem (3 blocos)');
     await A.page.click('#bIdle');
     check(await until(A.page, () => document.querySelectorAll('.tile.idle-hidden').length === 3, null, 3000), 'o botão oculta quem não tem câmera nem tela (3 blocos)');
-    check(await A.page.evaluate(() => !document.getElementById('voiceBar').hidden && [...document.querySelectorAll('#voiceBar .pill')].map((e) => e.textContent).sort().join() === 'Ana (você),Bruno,Carla'), 'uma faixa lista quem está só no microfone');
+    check(await A.page.evaluate(() => !document.getElementById('voiceBar').hidden && [...document.querySelectorAll('#voiceBar .pill')].map((e) => e.lastElementChild.textContent).sort().join() === 'Ana (você),Bruno,Carla'), 'uma faixa lista quem está só no microfone');
     check(await A.page.evaluate(() => document.getElementById('bIdle').dataset.badge === '3' && document.getElementById('bIdle').getAttribute('aria-pressed') === 'true'), 'o botão mostra quantos estão ocultos');
     check(await A.page.evaluate(() => !document.getElementById('empty').hidden && /Ninguém está com câmera/.test(document.getElementById('empty').textContent)), 'sem ninguém visível, o app explica');
     check((await growing(A.page, B.id, 0, 1500)).ok, 'o áudio de quem está oculto continua chegando');
@@ -950,7 +1057,7 @@ async function featTests() {
     await shot(A.page, '8a-so-voz');
     await B.page.click('#bCam');
     check(await until(A.page, (id) => !window.__resenha.tiles.get(id).el.classList.contains('idle-hidden') && window.__resenha.S.peers.get(id).state.cam, B.id, 6000), 'quem liga a câmera volta a aparecer');
-    check(await A.page.evaluate(() => [...document.querySelectorAll('#voiceBar .pill')].map((e) => e.textContent).sort().join() === 'Ana (você),Carla' && document.getElementById('bIdle').dataset.badge === '2'), 'a faixa e o contador se atualizam (sai o Bruno)');
+    check(await A.page.evaluate(() => [...document.querySelectorAll('#voiceBar .pill')].map((e) => e.lastElementChild.textContent).sort().join() === 'Ana (você),Carla' && document.getElementById('bIdle').dataset.badge === '2'), 'a faixa e o contador se atualizam (sai o Bruno)');
     await toggleShare(C.page);
     check(await until(A.page, (id) => !window.__resenha.tiles.get(id).el.classList.contains('idle-hidden'), C.id, 6000), 'quem transmite tela também fica à vista');
     await toggleShare(C.page);
@@ -1007,6 +1114,1090 @@ async function featTests() {
 /* ------------------------------------------------ sala cheia: 13 pessoas */
 // Esta máquina de testes tem 2 núcleos: 13 navegadores completos (156 ligações) não cabem nela (a carga passa de 50).
 // Por isso: 7 navegadores de verdade ligados entre si + 6 membros simulados só para ocupar vagas (a interface vê 13 pessoas).
+async function fsTests() {
+  console.log('\n== Tela cheia (bloco, app inteiro, tecla F, sem suporte do navegador, janela do app) ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required'] });
+  try {
+    const code = 'tc-' + Math.floor(Math.random() * 90000);
+    const A = await openPeer(browser, 'Ana', code), B = await openPeer(browser, 'Bruno', code);
+    for (const p of [A, B]) await p.page.waitForFunction(() => window.__resenha.S.peers.size === 1, null, { timeout: 15000 });
+    const pg = A.page, sid = B.id + ':s';
+    const st = () => pg.evaluate(() => ({
+      app: document.body.classList.contains('fs-app'), tile: document.body.classList.contains('fs-tile'), idle: document.body.classList.contains('fs-idle'),
+      native: !!document.fullscreenElement, nativeRoot: document.fullscreenElement === document.documentElement,
+      pressed: document.getElementById('bFs').getAttribute('aria-pressed'),
+    }));
+    const rectOf = (sel) => pg.evaluate((s2) => { const r = document.querySelector(s2).getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }; }, sel);
+
+    // botão na barra existe e começa desligado; sem transmissão, o bloco com câmera apagada não oferece tela cheia
+    check(await pg.evaluate(() => !!document.getElementById('bFs') && document.getElementById('bFs').getAttribute('aria-pressed') === 'false'), 'a barra tem o botão de tela cheia do app');
+    check(await pg.evaluate(() => [...document.querySelectorAll('.tile .fs-btn')].every((b) => getComputedStyle(b).display === 'none')), 'bloco sem imagem não mostra o botão de tela cheia');
+
+    // transmissão chega
+    await toggleShare(B.page);
+    check(await until(pg, (k) => { const t = window.__resenha.tiles.get(k); return !!t && !t.el.classList.contains('novideo') && !!t.video.srcObject; }, sid, 15000), 'a transmissão aparece para quem assiste');
+
+    // câmeras ligadas dos dois lados (é o que a faixa ao lado da transmissão deve mostrar)
+    await pg.click('#bCam'); await B.page.click('#bCam');
+    check(await until(pg, (id) => { const t = window.__resenha.tiles.get(id); return !!t && !t.el.classList.contains('novideo'); }, B.id, 15000), 'a câmera do Bruno chega para a Ana');
+    await sleep(400);
+    const normalRect = await rectOf('.tile.screen'), focusBefore = await pg.evaluate(() => window.__resenha.S.focus);
+    const dump = (pp) => pp.evaluate(() => [document.body.className, !!document.fullscreenElement, ...[...document.querySelectorAll('.tile')].map((e) => e.className.replace('tile ', '') + ':' + Math.round(e.getBoundingClientRect().width) + 'x' + Math.round(e.getBoundingClientRect().height))].join(' | '));
+    const wake = async () => { await pg.mouse.move(500, 300); await pg.mouse.move(520, 320); };
+
+    // ---- botão do bloco
+    await pg.hover('.tile.screen'); await sleep(350);
+    check(await pg.evaluate(() => { const b = document.querySelector('.tile.screen .fs-btn'); const c = getComputedStyle(b); return c.display !== 'none' && Number(c.opacity) > 0.9; }), 'passando o mouse no bloco da transmissão aparece o botão de tela cheia');
+    await pg.click('.tile.screen .fs-btn');
+    check(await until(pg, () => document.body.classList.contains('fs-tile'), null, 3000), 'o botão coloca a transmissão em tela cheia');
+    await sleep(400);
+    let r = await rectOf('.tile.screen');
+    check(r.h > normalRect.h + 60 && r.w >= normalRect.w, 'a transmissão fica maior (aproveita a tela toda)', `${JSON.stringify(normalRect)} -> ${JSON.stringify(r)}`);
+    const strip = await pg.evaluate(() => [...document.querySelectorAll('.tile.cam')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => { const b = e.getBoundingClientRect(); return { x: Math.round(b.x), w: Math.round(b.width) }; }));
+    check(strip.length === 2 && strip.every((s2) => s2.x >= r.x + r.w && s2.w > 150), 'as duas câmeras ligadas aparecem numa faixa ao lado da transmissão', JSON.stringify(strip));
+    await until(pg, () => !!document.fullscreenElement, null, 3000);
+    let s0 = await st();
+    check(s0.nativeRoot, 'pediu tela cheia de verdade ao navegador', JSON.stringify(s0));
+    check(await pg.evaluate(() => !document.getElementById('bFsCams').hidden), 'aparece o botão para esconder as câmeras');
+    check(await pg.evaluate(() => getComputedStyle(document.querySelector('.tile.screen video')).objectFit === 'contain'), 'a imagem não é cortada (cabe inteira)');
+    check(await pg.evaluate(() => document.getElementById('bFs').title === 'Sair da tela cheia' && getComputedStyle(document.querySelector('.tile.screen .fs-btn')).display === 'none'), 'o botão da barra vira “Sair da tela cheia” (o do vídeo some, para não ficar atrás da barra)');
+    check(await until(pg, () => document.body.classList.contains('fs-idle'), null, 5000), 'parado por uns segundos, os botões somem');
+    await pg.mouse.move(300, 300); await pg.mouse.move(330, 320);
+    check(await until(pg, () => !document.body.classList.contains('fs-idle'), null, 2000), 'mexer o mouse traz os botões de volta');
+    check((await growing(pg, B.id, 2, 1500)).ok, 'a transmissão continua chegando em tela cheia');
+    await shot(pg, '9a-tela-cheia-bloco');
+
+    // só a transmissão: o botão esconde as câmeras, e a escolha fica salva
+    await wake(); await pg.click('#bFsCams'); await sleep(300);
+    check(await pg.evaluate(() => [...document.querySelectorAll('.tile.cam')].every((e) => getComputedStyle(e).display === 'none') && getComputedStyle(document.querySelector('.tile.screen')).display !== 'none'), '“só a transmissão” esconde as câmeras e mantém o vídeo');
+    check(await pg.evaluate(() => JSON.parse(localStorage.getItem('resenha.prefs')).fsSolo === true && document.getElementById('bFsCams').getAttribute('aria-pressed') === 'true'), 'a escolha fica salva e o botão fica marcado');
+    check((await growing(pg, B.id, 0, 1200)).ok, 'o som de quem está com a câmera escondida continua chegando');
+    await shot(pg, '9a2-so-transmissao');
+    await wake(); await pg.click('#bFsCams'); await sleep(300);
+    check(await pg.evaluate(() => [...document.querySelectorAll('.tile.cam')].filter((e) => getComputedStyle(e).display !== 'none').length === 2), 'desligar de novo traz as câmeras de volta');
+
+    // quem está sem câmera não ocupa a faixa; aparece só o nome na faixa de cima
+    await wake(); await pg.click('#bCam'); await sleep(500);
+    check(await pg.evaluate(() => { const me = window.__resenha.tiles.get('me'); return me.el.classList.contains('idle-hidden') && [...document.querySelectorAll('#voiceBar .pill')].map((e) => e.lastElementChild.textContent).join() === 'Ana (você)'; }), 'quem desliga a câmera sai da faixa e vira só um nome em cima');
+    await wake(); await pg.click('#bCam'); await sleep(500);
+    check(await pg.evaluate(() => !window.__resenha.tiles.get('me').el.classList.contains('idle-hidden')), 'ligando a câmera de novo, volta para a faixa');
+    // quem transmite sem câmera também não vira um bloco vazio na faixa (o vídeo já o representa)
+    await B.page.click('#bCam'); await sleep(700);
+    check(await pg.evaluate((id) => window.__resenha.tiles.get(id).el.classList.contains('idle-hidden') && ![...document.querySelectorAll('#voiceBar .pill')].some((e) => /Bruno/.test(e.textContent)), B.id), 'quem transmite sem câmera não ocupa a faixa nem aparece como “só microfone”');
+    await B.page.click('#bCam');
+    check(await until(pg, (id) => !window.__resenha.tiles.get(id).el.classList.contains('idle-hidden'), B.id, 6000), 'quando liga a câmera, volta para a faixa');
+
+    await wake(); await pg.click('#bFs');
+    check(await until(pg, () => !document.body.classList.contains('fs-tile') && !document.fullscreenElement, null, 3000), 'o botão da barra sai da tela cheia');
+    await sleep(400);
+    r = await rectOf('.tile.screen');
+    check(Math.abs(r.w - normalRect.w) <= 2 && Math.abs(r.h - normalRect.h) <= 2, 'ao sair, tudo volta ao tamanho normal', JSON.stringify({ normalRect, r }));
+    check(await pg.evaluate((f) => window.__resenha.S.focus === f && document.querySelectorAll('.tile.idle-hidden, .tile.solo-hidden').length === 0, focusBefore), 'ao sair, o destaque e quem aparece voltam como estavam');
+
+    // ---- duplo clique e tecla F
+    await pg.dblclick('.tile.screen', { position: { x: 80, y: 80 } });
+    check(await until(pg, () => document.body.classList.contains('fs-tile'), null, 3000), 'duplo clique no vídeo entra em tela cheia');
+    await pg.dblclick('.tile.screen', { position: { x: 80, y: 80 } });
+    check(await until(pg, () => !document.body.classList.contains('fs-tile'), null, 3000), 'duplo clique de novo sai');
+    await pg.keyboard.press('f');
+    check(await until(pg, () => document.body.classList.contains('fs-tile'), null, 3000), 'tecla F com transmissão no ar coloca a transmissão em tela cheia');
+    await pg.keyboard.press('f');
+    check(await until(pg, () => !document.body.classList.contains('fs-tile') && !document.fullscreenElement, null, 3000), 'tecla F de novo sai', await dump(pg));
+    // sair e entrar de novo bem rápido (o pedido de saída do navegador ainda pode estar a caminho) não pode derrubar a tela cheia nova
+    let flick = 0;
+    for (let i = 0; i < 6; i++) {
+      await pg.keyboard.press('f');
+      await until(pg, () => document.body.classList.contains('fs-tile') && !!document.fullscreenElement, null, 3000);
+      await pg.keyboard.press('f');
+      await pg.keyboard.press('f');
+      await pg.waitForTimeout(450);
+      if (await pg.evaluate(() => document.body.classList.contains('fs-tile') && !!document.fullscreenElement)) flick++;
+      await pg.keyboard.press('f');
+      await until(pg, () => !document.body.classList.contains('fs-tile') && !document.fullscreenElement, null, 3000);
+    }
+    check(flick === 6, 'sair e entrar de novo logo em seguida mantém a tela cheia (6 de 6)', `${flick} de 6`);
+    // apertar F duas vezes bem rápido (antes de o navegador confirmar) não pode deixar a tela cheia presa
+    await pg.keyboard.press('f'); await pg.keyboard.press('f'); await sleep(1200);
+    check(await pg.evaluate(() => !document.fullscreenElement && !document.body.classList.contains('fs-tile') && !document.body.classList.contains('fs-app') && !document.querySelector('.tile.fs-tile')), 'F duas vezes seguidas não deixa a tela cheia presa');
+    check(await pg.evaluate(() => { const b = document.getElementById('bChat').getBoundingClientRect(); const e = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2); return !!e && !!e.closest('#bChat'); }), 'depois de sair da tela cheia a barra de botões volta a receber cliques', await pg.evaluate(() => { const b = document.getElementById('bChat').getBoundingClientRect(); const e = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2); return (e ? e.outerHTML.slice(0, 80) : 'nada') + ' | ' + document.body.className + ' | ' + [...document.querySelectorAll('.tile')].map((t) => t.className + ':' + JSON.stringify(t.getBoundingClientRect())).join(' ; '); }));
+    await pg.click('#bChat'); await pg.focus('#chatInput'); await pg.keyboard.type('fff');
+    check(await pg.evaluate(() => document.getElementById('chatInput').value === 'fff') && !(await st()).tile, 'digitar “f” no chat não ativa a tela cheia');
+    await pg.fill('#chatInput', ''); await pg.click('#bChat');
+
+    // ---- transmissão termina com o bloco em tela cheia
+    await pg.click('.tile.screen .fs-btn');
+    check(await until(pg, () => document.body.classList.contains('fs-tile') && !!document.fullscreenElement, null, 3000), 'entra em tela cheia de novo');
+    await pg.evaluate(() => document.fullscreenElement && document.exitFullscreen()); // é o que o navegador faz quando se aperta Esc
+    check(await until(pg, () => !document.body.classList.contains('fs-tile') && !document.querySelector('.tile.fs-tile'), null, 3000), 'Esc (o navegador sai por conta própria): o app acompanha e volta ao normal');
+    await pg.click('.tile.screen .fs-btn');
+    check(await until(pg, () => document.body.classList.contains('fs-tile'), null, 3000), 'entra de novo depois do Esc');
+    await toggleShare(B.page);
+    check(await until(pg, () => !document.body.classList.contains('fs-tile') && !document.fullscreenElement && !document.querySelector('.tile.fs-tile'), null, 8000), 'se a transmissão acaba, sai da tela cheia sozinho');
+
+    // ---- app inteiro
+    const normal = await rectOf('#stage');
+    await pg.click('#bFs');
+    check(await until(pg, () => document.body.classList.contains('fs-app'), null, 3000), 'o botão da barra coloca o app inteiro em tela cheia');
+    await until(pg, () => !!document.fullscreenElement, null, 3000);
+    s0 = await st();
+    check(s0.native && s0.pressed === 'true', 'pediu tela cheia de verdade e o botão fica marcado', JSON.stringify(s0));
+    await sleep(400);
+    const big = await rectOf('#stage');
+    check(big.h > normal.h + 80, 'a área das pessoas cresce (barras viram sobreposição)', `${normal.h} -> ${big.h}`);
+    check(await pg.evaluate(() => getComputedStyle(document.querySelector('.controls')).position === 'fixed'), 'a barra de botões flutua por cima');
+    const gone = await until(pg, () => document.body.classList.contains('fs-idle'), null, 5000); await sleep(400);
+    check(gone && await pg.evaluate(() => getComputedStyle(document.querySelector('.controls')).opacity === '0'), 'as barras somem sozinhas depois de uns segundos');
+    await pg.mouse.move(400, 400); await pg.mouse.move(420, 420);
+    check(await until(pg, () => !document.body.classList.contains('fs-idle') && getComputedStyle(document.querySelector('.controls')).opacity === '1', null, 2000), 'mexer o mouse traz a barra de volta');
+    await shot(pg, '9b-tela-cheia-app');
+    await pg.keyboard.press('f');
+    check(await until(pg, () => !document.body.classList.contains('fs-app') && !document.fullscreenElement, null, 3000), 'tecla F sem transmissão alterna o app inteiro (sai)');
+    check((await rectOf('#stage')).h === normal.h, 'ao sair, o tamanho volta ao normal');
+    await pg.keyboard.press('f');
+    check(await until(pg, () => document.body.classList.contains('fs-app'), null, 3000), 'tecla F sem transmissão entra em tela cheia do app');
+    await until(pg, () => !!document.fullscreenElement, null, 3000);
+    await pg.evaluate(() => document.fullscreenElement && document.exitFullscreen());
+    check(await until(pg, () => !document.body.classList.contains('fs-app') && document.getElementById('bFs').getAttribute('aria-pressed') === 'false', null, 3000), 'Esc no app inteiro: o app acompanha e volta ao normal');
+    await pg.keyboard.press('f');
+    check(await until(pg, () => document.body.classList.contains('fs-app'), null, 3000), 'entra de novo depois do Esc (app inteiro)');
+    await pg.evaluate(() => document.getElementById('bLeave').click());
+    check(await until(pg, () => !document.body.classList.contains('fs-app') && !document.fullscreenElement, null, 4000), 'sair da sala também sai da tela cheia');
+    check(A.errors.length === 0 && B.errors.length === 0, 'sem erros na página', A.errors.concat(B.errors).join(' | '));
+
+    // ---- navegador sem tela cheia (iPhone): fica o modo em CSS
+    const code2 = 'tc2-' + Math.floor(Math.random() * 90000);
+    const noFs = () => { for (const k of ['requestFullscreen', 'webkitRequestFullscreen']) { try { Element.prototype[k] = undefined; } catch { /* ok */ } } };
+    const C = await openPeer(browser, 'Carla', code2, false, null, noFs), D = await openPeer(browser, 'Dan', code2);
+    for (const p of [C, D]) await p.page.waitForFunction(() => window.__resenha.S.peers.size === 1, null, { timeout: 15000 });
+    await toggleShare(D.page);
+    check(await until(C.page, (k) => { const t = window.__resenha.tiles.get(k); return !!t && !t.el.classList.contains('novideo'); }, D.id + ':s', 15000), 'chega a transmissão (navegador sem tela cheia)');
+    await C.page.hover('.tile.screen'); await C.page.click('.tile.screen .fs-btn');
+    await sleep(300);
+    const rc = await C.page.evaluate(() => { const r = document.querySelector('.tile.screen').getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height), cls: document.querySelector('.tile.screen').classList.contains('fs-tile'), native: !!document.fullscreenElement }; });
+    check(rc.cls && !rc.native && rc.w > 900 && rc.h > 520, 'sem suporte, o modo cinema também aproveita a janela inteira', JSON.stringify(rc) + ' ' + await dump(C.page));
+    await C.page.keyboard.press('Escape');
+    check(await until(C.page, () => !document.querySelector('.tile.fs-tile') && !document.body.classList.contains('fs-tile'), null, 2000), 'Esc sai do modo cinema');
+    await C.page.click('#bFs');
+    check(await until(C.page, () => document.body.classList.contains('fs-app'), null, 2000) && !(await C.page.evaluate(() => !!document.fullscreenElement)), 'app inteiro também funciona sem suporte');
+    await C.page.keyboard.press('Escape');
+    check(await until(C.page, () => !document.body.classList.contains('fs-app'), null, 2000), 'Esc sai do app em modo cinema');
+    check(C.errors.length === 0 && D.errors.length === 0, 'sem erros na página (sem suporte)', C.errors.concat(D.errors).join(' | '));
+
+    // ---- dentro do app instalado: a janela também vai para tela cheia (quando o instalador novo permite)
+    const code3 = 'tc3-' + Math.floor(Math.random() * 90000);
+    const tauri = () => { window.__tauriCalls = []; window.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } }, invoke: (c, a) => { window.__tauriCalls.push([c, a]); return Promise.resolve(); } }; };
+    const E = await openPeer(browser, 'Edu', code3, false, null, tauri);
+    await E.page.click('#bFs'); await sleep(400);
+    let calls = await E.page.evaluate(() => window.__tauriCalls);
+    check(calls.some((c) => c[0] === 'plugin:window|set_fullscreen' && c[1].value === true && c[1].label === 'main'), 'no app, a janela é colocada em tela cheia', JSON.stringify(calls));
+    await E.page.click('#bFs'); await sleep(400);
+    calls = await E.page.evaluate(() => window.__tauriCalls);
+    check(calls.length === 2 && calls[1][1].value === false, 'ao sair, a janela volta ao normal', JSON.stringify(calls));
+    const code4 = 'tc4-' + Math.floor(Math.random() * 90000);
+    const tauriNo = () => { window.__tauriCalls = []; window.__TAURI_INTERNALS__ = { invoke: (c, a) => { window.__tauriCalls.push([c, a]); return Promise.reject(new Error('not allowed')); } }; };
+    const F = await openPeer(browser, 'Fabi', code4, false, null, tauriNo);
+    await F.page.click('#bFs'); await sleep(400);
+    check((await F.page.evaluate(() => document.body.classList.contains('fs-app'))), 'instalador antigo (permissão negada): continua funcionando em tela cheia dentro da janela');
+    await F.page.click('#bFs'); await sleep(400);
+    calls = await F.page.evaluate(() => window.__tauriCalls);
+    check(calls.length === 1 && !(await F.page.evaluate(() => document.body.classList.contains('fs-app'))), 'permissão negada não gera chamadas repetidas nem erro', JSON.stringify(calls));
+    check(E.errors.length === 0 && F.errors.length === 0, 'sem erros na página (app)', E.errors.concat(F.errors).join(' | '));
+  } finally { await browser.close(); }
+}
+
+async function cursorTests() {
+  console.log('\n== Mouse na transmissão (ocultar o cursor da captura) ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
+  try {
+    const A = await openPeer(browser, 'Ana', 'cur-' + Math.floor(Math.random() * 90000));
+    const asked = () => A.page.evaluate(() => JSON.parse(window.__asked));
+    const start = async (val) => {
+      await A.page.click('#bScr'); await A.page.waitForFunction(() => document.getElementById('shareDlg').open);
+      if (val) await A.page.selectOption('#selShareCursor', val);
+      await A.page.click('#btnShareGo');
+      return until(A.page, () => !!window.__resenha.L.scrV, null, 6000);
+    };
+    const stop = async () => { await A.page.click('#bScr'); return until(A.page, () => !window.__resenha.L.scrV, null, 6000); };
+
+    await A.page.click('#bScr'); await A.page.waitForFunction(() => document.getElementById('shareDlg').open);
+    check(await A.page.evaluate(() => document.getElementById('selShareCursor').value === 'auto'), 'o diálogo começa com o mouse no padrão (mostrar)');
+    await A.page.click('#btnShareCancel');
+    check(await start(null) && (await asked()).video.cursor === undefined, 'padrão: nenhuma restrição de cursor é pedida ao sistema', await A.page.evaluate(() => window.__asked));
+    check(await stop(), 'a transmissão para');
+    check(await start('never') && (await asked()).video.cursor === 'never', '“Ocultar” pede ao sistema que não capture o mouse', await A.page.evaluate(() => window.__asked));
+    check(await A.page.evaluate(() => JSON.parse(localStorage.getItem('resenha.prefs')).shareCursor === 'never'), 'a escolha fica salva');
+    const diag = await A.page.evaluate(async () => String(await window.__resenha.buildDiag()));
+    check(/mouse oculto/.test(diag), 'o diagnóstico registra que o mouse foi ocultado', (diag.match(/passos da transmissão[^\n]*/) || ['sem linha de passos'])[0].slice(0, 200));
+    check(await stop(), 'a transmissão para de novo');
+    await A.page.click('#bScr'); await A.page.waitForFunction(() => document.getElementById('shareDlg').open);
+    check(await A.page.evaluate(() => document.getElementById('selShareCursor').value === 'never'), 'ao reabrir o diálogo, a escolha anterior aparece marcada');
+    await A.page.selectOption('#selShareCursor', 'auto'); await A.page.click('#btnShareGo'); await until(A.page, () => !!window.__resenha.L.scrV, null, 6000);
+    check((await asked()).video.cursor === undefined, 'voltando para “Mostrar”, o pedido volta ao padrão');
+    check(A.errors.length === 0, 'sem erros na página', A.errors.join(' | '));
+  } finally { await browser.close(); }
+}
+
+async function avatarServerTests() {
+  console.log('\n== Servidor: foto de perfil ==');
+  const good = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBD' + 'A'.repeat(200) + '==';
+  const a = await raw('sala-foto', 'Ana', undefined, PORT, { avatar: good });
+  await a.next((m) => m.t === 'welcome');
+  const b = await raw('sala-foto', 'Bia');
+  const wb = await b.next((m) => m.t === 'welcome');
+  check(wb.peers.length === 1 && wb.peers[0].avatar === good, 'quem entra depois recebe a foto de quem já estava');
+  const pj = await a.next((m) => m.t === 'peer-join');
+  check(pj.avatar === '', 'quem entra sem foto chega com foto vazia');
+
+  // troca durante a chamada
+  b.send({ t: 'avatar', data: good });
+  const up = await a.next((m) => m.t === 'avatar' && m.id === wb.id);
+  check(up.avatar === good, 'trocar a foto avisa os outros na hora');
+  const c = await raw('sala-foto', 'Caio');
+  const wc = await c.next((m) => m.t === 'welcome');
+  check(wc.peers.find((p) => p.id === wb.id).avatar === good, 'quem chega depois vê a foto já trocada');
+
+  // limite de ritmo: trocas em sequência rápida são ignoradas
+  const good2 = good.replace('AAAA', 'BBBB');
+  b.send({ t: 'avatar', data: good2 });
+  await sleep(300);
+  check(!a.msgs.some((m) => m.t === 'avatar' && m.avatar === good2), 'trocas em sequência rápida são ignoradas');
+  await sleep(600);
+  b.send({ t: 'avatar', data: good2 });
+  check((await a.next((m) => m.t === 'avatar' && m.avatar === good2)).avatar === good2, 'depois do intervalo, a troca passa');
+
+  // só imagem pequena em data URL; o resto é ignorado e a foto atual continua
+  const bads = {
+    'endereço': 'https://exemplo.com/foto.jpg', 'script': 'javascript:alert(1)', 'svg': 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+    'html': 'data:text/html;base64,PGgxPmE8L2gxPg==', 'aspas': 'data:image/png;base64,AAAA"onerror="x', 'grande': 'data:image/jpeg;base64,' + 'A'.repeat(24100),
+    'número': 12345, 'objeto': { a: 1 },
+  };
+  const avCount = () => a.msgs.filter((m) => m.t === 'avatar' && m.id === wb.id).length;
+  const before = avCount();
+  for (const v of Object.values(bads)) b.send({ t: 'avatar', data: v });
+  await sleep(500);
+  check(avCount() === before, `${Object.keys(bads).length} tipos de foto inválida (endereço, script, SVG, HTML, aspas, grande demais…) são ignorados`);
+  const f = await raw('sala-foto', 'Fabi');
+  const wf = await f.next((m) => m.t === 'welcome');
+  check(wf.peers.find((p) => p.id === wb.id).avatar === good2, 'depois das tentativas inválidas a foto atual continua a mesma');
+  await sleep(750);
+  b.send({ t: 'avatar', data: '' });
+  check((await a.next((m) => m.t === 'avatar' && m.id === wb.id && m.avatar === '')).avatar === '', 'remover a foto (texto vazio) avisa os outros');
+
+  // entrar já com foto inválida
+  const d = await raw('sala-foto', 'Duda', undefined, PORT, { avatar: 'javascript:alert(1)' });
+  await d.next((m) => m.t === 'welcome');
+  const pj2 = await a.next((m) => m.t === 'peer-join' && m.name === 'Duda');
+  check(pj2.avatar === '', 'entrar com foto inválida resulta em foto vazia');
+  // voltar rápido com outra foto avisa os outros
+  const e = await raw('sala-foto', 'Edu', undefined, PORT, { avatar: good });
+  const we = await e.next((m) => m.t === 'welcome');
+  e.ws.close(); await sleep(400);
+  const e2 = await raw('sala-foto', 'Edu', we.id, PORT, { avatar: good2 });
+  await e2.next((m) => m.t === 'welcome');
+  check((await a.next((m) => m.t === 'avatar' && m.id === we.id && m.avatar === good2)).avatar === good2, 'voltar rápido com outra foto avisa os outros');
+  for (const x of [a, b, c, d, e2, f]) { try { x.ws.close(); } catch { /* ok */ } }
+}
+
+// PNGs de teste feitos num navegador de verdade (canvas), para escolher "do computador" sem depender de arquivos no disco.
+async function makePng(browser, kind) {
+  const pg = await browser.newPage();
+  const b64 = await pg.evaluate((k) => {
+    const c = document.createElement('canvas'), g = c.getContext('2d');
+    if (k === 'wide') { c.width = 300; c.height = 100; g.fillStyle = '#f00'; g.fillRect(0, 0, 150, 100); g.fillStyle = '#00f'; g.fillRect(150, 0, 150, 100); }
+    else if (k === 'transparent') { c.width = 64; c.height = 64; }
+    else { c.width = 200; c.height = 200; g.fillStyle = '#3c3'; g.fillRect(0, 0, 200, 200); }
+    return c.toDataURL('image/png').split(',')[1];
+  }, kind);
+  await pg.close();
+  return { name: `${kind}.png`, mimeType: 'image/png', buffer: Buffer.from(b64, 'base64') };
+}
+const pixel = (page, dataUrl, x, y) => page.evaluate(async ([u, px, py]) => {
+  const im = new Image(); im.src = u; await im.decode();
+  const c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
+  const g = c.getContext('2d'); g.drawImage(im, 0, 0);
+  return Array.from(g.getImageData(px, py, 1, 1).data);
+}, [dataUrl, x, y]);
+
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tela inicial (divisão na diagonal)
+// ---------------------------------------------------------------------------------------------------------------------
+async function landingTests() {
+  console.log('\n== Tela inicial ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
+  const shots = process.env.SHOTS || '';
+  try {
+    const open = async (opts = {}, url = '/') => {
+      const ctx = await browser.rawContext({ viewport: { width: 1100, height: 700 }, ...opts });
+      const page = await ctx.newPage();
+      const errors = []; page.on('pageerror', (e) => errors.push(String(e)));
+      await page.goto(BASE + url);
+      return { ctx, page, errors };
+    };
+    const cut = (page) => page.evaluate(() => parseFloat(getComputedStyle(document.getElementById('landing')).getPropertyValue('--cut')));
+    const at = (page, x, y) => page.evaluate(([a, b]) => { const e = document.elementFromPoint(a, b); const h = e && e.closest('button'); return h ? h.id : (e ? e.className || e.tagName : null); }, [x, y]);
+
+    const { ctx, page, errors } = await open();
+    check(await page.evaluate(() => !document.getElementById('landing').hidden && document.getElementById('lobby').inert), 'ao abrir, a tela inicial aparece e a entrada fica por baixo, inativa');
+    check(await page.evaluate(() => /Entrar rápido/.test(document.getElementById('landGuest').textContent) && /Minha conta/.test(document.getElementById('landAccount').textContent)), 'as duas escolhas: “Entrar rápido” e “Minha conta”');
+    await page.mouse.move(-1, -1); await page.waitForTimeout(700); check(Math.abs(await cut(page) - 50) < 0.5, 'em repouso a divisão fica no meio');
+    check((await at(page, 120, 80)) === 'landGuest' && (await at(page, 980, 620)) === 'landAccount', 'cada lado responde ao clique só na sua parte (a diagonal é respeitada)');
+    check((await at(page, 560, 20)) === 'landAccount' && (await at(page, 540, 20)) === 'landGuest' && (await at(page, 540, 680)) === 'landGuest' && (await at(page, 560, 680)) === 'landAccount' ? false : true, 'a linha de corte é inclinada: perto do centro, em cima e embaixo, os lados trocam de dono');
+    if (shots) await page.screenshot({ path: `${shots}/land-idle.png` });
+
+    await page.hover('#landGuest', { position: { x: 120, y: 300 } }); await page.waitForTimeout(700);
+    check((await cut(page)) > 60, 'mouse no lado esquerdo: ele cresce');
+    check(await page.evaluate(() => getComputedStyle(document.getElementById('landAccount')).filter !== 'none'), 'o outro lado escurece');
+    check((await at(page, 650, 350)) === 'landGuest', 'o lado que cresceu passa a ocupar o espaço novo');
+    if (shots) await page.screenshot({ path: `${shots}/land-hover-a.png` });
+    await page.hover('#landAccount', { position: { x: 900, y: 300 } }); await page.waitForTimeout(700);
+    check((await cut(page)) < 40, 'mouse no lado direito: ele cresce');
+    if (shots) await page.screenshot({ path: `${shots}/land-hover-b.png` });
+    await page.reload(); await page.keyboard.press('Tab');
+    await page.waitForTimeout(700);
+    check(await page.evaluate(() => document.activeElement && document.activeElement.id === 'landGuest') && (await cut(page)) > 60, 'o teclado faz o mesmo que o mouse (foco no lado esquerdo)');
+    await page.keyboard.press('Tab'); await page.waitForTimeout(700);
+    check((await cut(page)) < 40, 'Tab passa para o lado direito');
+
+    await page.click('#landAccount', { position: { x: 900, y: 300 } });
+    check(await until(page, () => document.getElementById('acctDlg').open, null, 3000) && await page.evaluate(() => !document.getElementById('landing').hidden), '“Minha conta” abre a janela de conta e a tela inicial continua atrás');
+    await page.click('#acCancel');
+    check(await page.evaluate(() => !document.getElementById('acctDlg').open), '“Cancelar” fecha a janela de conta');
+
+    await page.click('#landGuest', { position: { x: 120, y: 300 } });
+    check(await until(page, () => document.getElementById('landing').hidden, null, 3000), '“Entrar rápido”: a tela inicial some');
+    check(await page.evaluate(() => !document.getElementById('lobby').inert && document.activeElement && document.activeElement.id === 'name'), 'a entrada fica ativa e o cursor vai para o nome');
+    await page.fill('#name', 'Rápido'); await page.fill('#code', 'ini-' + Math.floor(Math.random() * 9000 + 1000)); await page.click('#joinBtn');
+    check(await until(page, () => !document.getElementById('room').hidden, null, 6000), 'dá para entrar numa sala depois de escolher “Entrar rápido”');
+    check(errors.length === 0, 'sem erros no console da tela inicial', errors.join(' | '));
+    await ctx.close();
+
+    // voltar para o início
+    { const t = await open(); await t.page.click('#landGuest', { position: { x: 120, y: 300 } }); await until(t.page, () => document.getElementById('landing').hidden, null, 3000);
+      await t.page.click('#lobbyBack');
+      check(await t.page.evaluate(() => !document.getElementById('landing').hidden && document.getElementById('lobby').inert), '“← Início” volta para a tela inicial');
+      await t.ctx.close(); }
+
+    // link de convite e dispensa guardada
+    { const t = await open({}, '/#lua-vento-4821');
+      check(await t.page.evaluate(() => document.getElementById('landing').hidden && !document.getElementById('lobby').inert && document.getElementById('code').value === 'lua-vento-4821'), 'link de convite: pula a tela inicial e já traz o código');
+      await t.ctx.close(); }
+    { const t = await open({ storageState: { cookies: [], origins: [{ origin: BASE, localStorage: [{ name: 'resenha.landing', value: 'off' }] }] } });
+      check(await t.page.evaluate(() => document.getElementById('landing').hidden), 'a dispensa guardada (resenha.landing=off) pula a tela inicial');
+      await t.ctx.close(); }
+
+    // sem animações
+    { const t = await open({ reducedMotion: 'reduce' });
+      await t.page.click('#landGuest', { position: { x: 120, y: 300 } });
+      check(await t.page.evaluate(() => document.getElementById('landing').hidden), 'com “reduzir animações” ligado, a troca é imediata');
+      await t.ctx.close(); }
+
+    // celular em pé
+    { const t = await open({ viewport: { width: 390, height: 800 }, hasTouch: true, isMobile: true });
+      check((await at(t.page, 195, 120)) === 'landGuest' && (await at(t.page, 195, 700)) === 'landAccount', 'celular: as escolhas ficam uma em cima da outra');
+      check(await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'celular: sem rolagem para os lados');
+      if (shots) await t.page.screenshot({ path: `${shots}/land-mobile.png` });
+      await t.page.tap('#landGuest', { position: { x: 100, y: 100 } });
+      check(await until(t.page, () => document.getElementById('landing').hidden, null, 3000), 'celular: tocar em “Entrar rápido” entra');
+      await t.ctx.close(); }
+  } finally { await browser.close(); }
+}
+
+
+// GIF animado de verdade (LZW feito à mão) para os testes: n quadros w×h, cada um de uma cor.
+function makeGif(w, h, colors) {
+  const out = [Buffer.from('GIF89a'), Buffer.from([w & 255, w >> 8, h & 255, h >> 8, 0xf7, 0, 0])];
+  const pal = Buffer.alloc(768); colors.forEach((c, i) => { pal[i * 3] = c[0]; pal[i * 3 + 1] = c[1]; pal[i * 3 + 2] = c[2]; });
+  out.push(pal, Buffer.from([0x21, 0xff, 0x0b]), Buffer.from('NETSCAPE2.0'), Buffer.from([3, 1, 0, 0, 0]));
+  const lzw = (idx) => { // min code size 8; só emite códigos literais e limpa a tabela de tempos em tempos
+    const bits = []; let acc = 0, n = 0, width = 9, next = 258;
+    const put = (c) => { acc |= c << n; n += width; while (n >= 8) { bits.push(acc & 255); acc >>= 8; n -= 8; } };
+    put(256);
+    for (const v of idx) { put(v); next++; if (next >= 511) { put(256); next = 258; } }
+    put(257); if (n > 0) bits.push(acc & 255);
+    return Buffer.from(bits);
+  };
+  colors.forEach((_, f) => {
+    out.push(Buffer.from([0x21, 0xf9, 4, 0x04, 10, 0, 0, 0]), Buffer.from([0x2c, 0, 0, 0, 0, w & 255, w >> 8, h & 255, h >> 8, 0, 8]));
+    const data = lzw(new Array(w * h).fill(f));
+    for (let i = 0; i < data.length; i += 255) { const part = data.subarray(i, i + 255); out.push(Buffer.from([part.length]), part); }
+    out.push(Buffer.from([0]));
+  });
+  out.push(Buffer.from([0x3b]));
+  return Buffer.concat(out);
+}
+
+/* ---------------------------------------------------------------- contas */
+const api = async (port, route, body, token) => {
+  const r = await fetch(`http://127.0.0.1:${port}/api/conta/${route}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+  return { status: r.status, ...(await r.json().catch(() => ({}))) };
+};
+
+async function accountServerTests() {
+  console.log('\n== Servidor: contas ==');
+  const P = PORT + 150;
+  let srv = await startServer({}, P, true);
+  try {
+    const r1 = await api(P, 'registrar', { user: 'Lyah', pass: 'senha-bem-boa', name: 'Lyah ✨' });
+    check(r1.status === 200 && r1.token && r1.me.user === 'lyah' && r1.me.name === 'Lyah ✨', 'cadastro cria a conta (usuário em minúsculo) e já devolve a sessão');
+    check((await api(P, 'registrar', { user: 'LYAH', pass: 'outra-senha-1' })).err === 'usuario-existe', 'usuário repetido (mesmo com outra caixa) é recusado');
+    check((await api(P, 'registrar', { user: 'ab', pass: 'senha-bem-boa' })).err === 'usuario-invalido', 'usuário curto demais é recusado');
+    check((await api(P, 'registrar', { user: 'a b c', pass: 'senha-bem-boa' })).err === 'usuario-invalido', 'usuário com espaço é recusado');
+    check((await api(P, 'registrar', { user: 'admin', pass: 'senha-bem-boa' })).err === 'usuario-reservado', 'usuário reservado (admin) é recusado');
+    check((await api(P, 'registrar', { user: 'carol', pass: 'curta' })).err === 'senha-fraca', 'senha com menos de 8 caracteres é recusada');
+    check((await api(P, 'registrar', { user: 'carol', pass: 'senha-bem-boa', name: 'lyah' })).err === 'nome-em-uso', 'nome na sala igual ao de outra conta é recusado');
+    check((await api(P, 'registrar', { user: '<b>x', pass: 'senha-bem-boa' })).err === 'usuario-invalido', 'usuário com símbolos é recusado');
+
+    const bad = await api(P, 'entrar', { user: 'lyah', pass: 'senha errada' });
+    check(bad.status === 401 && bad.err === 'login-invalido' && !bad.token, 'senha errada não entra');
+    const nobody = await api(P, 'entrar', { user: 'ninguem', pass: 'senha-bem-boa' });
+    check(nobody.status === 401 && nobody.err === 'login-invalido', 'usuário que não existe recebe a mesma resposta (não revela quem tem conta)');
+    const ok = await api(P, 'entrar', { user: 'LYAH', pass: 'senha-bem-boa' });
+    check(ok.status === 200 && ok.token && ok.token !== r1.token, 'entrar com a senha certa devolve uma sessão nova');
+    check((await api(P, 'eu', undefined, ok.token)).me.user === 'lyah', 'a sessão identifica a conta');
+    check((await api(P, 'eu', undefined, 'x'.repeat(43))).status === 401, 'sessão inventada não vale');
+    check((await api(P, 'registrar', { user: 'x', pass: 'y' })).err === 'usuario-invalido' && (await fetch(`http://127.0.0.1:${P}/api/conta/registrar`, { method: 'POST', body: 'x'.repeat(9000) }).then((r) => r.status).catch(() => 0)) !== 200, 'pedido enorme ou torto não passa');
+
+    // entrar numa sala
+    const acc = await raw('sala-conta', 'Qualquer Nome', undefined, P, { token: ok.token });
+    const wa = await acc.next((m) => m.t === 'welcome');
+    check(wa.acct === true && wa.name === 'Lyah ✨', 'ao entrar com a sessão, o nome é o da conta (o nome enviado é ignorado)');
+    const guest = await raw('sala-conta', 'Visitante', undefined, P);
+    const wg = await guest.next((m) => m.t === 'welcome');
+    check(wg.acct === false && wg.peers[0].acct === true && wg.peers[0].name === 'Lyah ✨', 'convidado entra sem marca de conta e vê quem tem conta');
+    check((await acc.next((m) => m.t === 'peer-join')).acct === false, 'quem tem conta vê o convidado marcado como sem conta');
+
+    // nomes de quem tem conta ficam protegidos
+    for (const [nm, why] of [['lyah', 'o usuário'], ['LYAH ✨', 'o nome na sala com outra caixa'], ['Lyah', 'o nome sem o enfeite'], ['Ádmin', 'nome reservado com acento']]) {
+      const g = await raw('sala-conta', nm, undefined, P);
+      const e = await g.next((m) => m.t === 'error' || m.t === 'welcome');
+      check(e.t === 'error' && e.code === 'nome-reservado', `convidado não pode usar ${why} (${nm})`);
+    }
+    const inv = await raw('sala-conta', 'Fulano', undefined, P, { token: 'sessao-que-nao-existe-123456' });
+    check((await inv.next((m) => m.t === 'error' || m.t === 'welcome')).code === 'sessao-invalida', 'sessão inválida na entrada é recusada com aviso claro');
+
+    // quem é convidado não toma o lugar de uma conta que caiu
+    acc.ws.close(); await sleep(300);
+    const thief = await raw('sala-conta', 'Visitante2', wa.id, P);
+    const wt = await thief.next((m) => m.t === 'welcome');
+    check(wt.id !== wa.id, 'convidado não consegue assumir o lugar de uma conta que caiu');
+    const back = await raw('sala-conta', 'x', wa.id, P, { token: ok.token });
+    check((await back.next((m) => m.t === 'welcome')).id === wa.id, 'a própria conta, voltando logo, mantém o lugar');
+
+    // trocar nome e senha
+    const ren = await api(P, 'nome', { name: 'Lyah Nova' }, ok.token);
+    check(ren.me && ren.me.name === 'Lyah Nova', 'trocar o nome mostrado funciona');
+    check((await api(P, 'nome', { name: 'Visitante' }, ok.token)).me.name === 'Visitante', 'nome de ex-convidado que ninguém usa pode ser escolhido');
+    const pw = await api(P, 'senha', { old: 'senha-bem-boa', pass: 'senha-nova-123' }, ok.token);
+    check(pw.token && (await api(P, 'eu', undefined, r1.token)).status === 401 && (await api(P, 'eu', undefined, pw.token)).status === 200, 'trocar a senha derruba as outras sessões e mantém a nova');
+    check((await api(P, 'senha', { old: 'errada', pass: 'outra-senha-1' }, pw.token)).err === 'login-invalido', 'trocar a senha exige a senha atual');
+    check((await api(P, 'entrar', { user: 'lyah', pass: 'senha-bem-boa' })).status === 401 && (await api(P, 'entrar', { user: 'lyah', pass: 'senha-nova-123' })).status === 200, 'a senha antiga deixa de valer');
+
+    // o banco guarda hash, não a senha
+    const dbBytes = fs.readdirSync(srv.dataDir).map((f) => fs.readFileSync(path.join(srv.dataDir, f))).reduce((a, b) => Buffer.concat([a, b]), Buffer.alloc(0));
+    check(dbBytes.length > 0 && !dbBytes.includes('senha-bem-boa') && !dbBytes.includes('senha-nova-123'), 'a senha não fica escrita em nenhum arquivo do banco');
+    check(!dbBytes.includes(pw.token), 'a sessão também não fica guardada em texto');
+
+    // sair
+    check((await api(P, 'sair', {}, pw.token)).ok === true && (await api(P, 'eu', undefined, pw.token)).status === 401, 'sair invalida a sessão');
+
+    // sobrevive a reinício
+    const keep = await api(P, 'entrar', { user: 'lyah', pass: 'senha-nova-123' });
+    const dir = srv.dataDir; srv.kill(); await sleep(500);
+    srv = await startServer({ DATA_DIR: dir }, P, true);
+    check((await api(P, 'eu', undefined, keep.token)).me.user === 'lyah', 'depois de reiniciar o servidor, a conta e a sessão continuam');
+    check((await api(P, 'entrar', { user: 'lyah', pass: 'senha-nova-123' })).status === 200, 'depois de reiniciar, o login continua funcionando');
+
+    // tentativas demais
+    for (let i = 0; i < 8; i++) await api(P, 'entrar', { user: 'lyah', pass: 'chute' + i });
+    const blocked = await api(P, 'entrar', { user: 'lyah', pass: 'senha-nova-123' });
+    check(blocked.status === 429 && blocked.err === 'muitas-tentativas', 'depois de 8 senhas erradas, o login é travado por uns minutos (mesmo com a senha certa)');
+  } finally { srv.kill(); }
+
+  // cadastro fechado
+  const P2 = PORT + 151;
+  const s2 = await startServer({ REGISTRO: 'fechado' }, P2, true);
+  try { check((await api(P2, 'registrar', { user: 'novo', pass: 'senha-bem-boa' })).err === 'registro-fechado', 'com REGISTRO=fechado ninguém cria conta sozinho'); } finally { s2.kill(); }
+  // contas desligadas: o servidor segue só com entrada rápida
+  const P3 = PORT + 152;
+  const s3 = await startServer({ CONTAS: 'off' }, P3, true);
+  try {
+    check((await api(P3, 'entrar', { user: 'a', pass: 'b' })).status === 503, 'com CONTAS=off a API de contas responde que está desligada');
+    const g = await raw('sala-off', 'Lyah', undefined, P3);
+    check((await g.next((m) => m.t === 'welcome')).acct === false, 'com CONTAS=off a entrada rápida continua igual');
+  } finally { s3.kill(); }
+}
+
+async function accountBrowserTests() {
+  console.log('\n== Contas no navegador ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
+  try {
+    const code = 'conta-' + Math.floor(Math.random() * 9000 + 1000);
+    const user = 'u' + Math.floor(Math.random() * 90000 + 10000);
+    const ctx = await browser.rawContext({ permissions: ['camera', 'microphone'], viewport: { width: 1100, height: 700 } });
+    await ctx.addInitScript(stubScreen);
+    const page = await ctx.newPage();
+    const errors = []; page.on('pageerror', (e) => errors.push(String(e)));
+    await page.goto(BASE + '/');
+    check(await page.evaluate(() => /Entrar ou criar conta/.test(document.getElementById('landAcctGo').textContent)), 'sem conta, o lado direito oferece “Entrar ou criar conta”');
+    await page.click('#landAccount', { position: { x: 900, y: 300 } });
+    check(await until(page, () => document.getElementById('acctDlg').open, null, 3000), '“Minha conta” abre a janela de conta');
+    await page.fill('#acUser', user); await page.fill('#acPass', 'curta'); await page.click('#tabNew');
+    await page.click('#acGo');
+    check(await until(page, () => /pelo menos 8/.test(document.getElementById('acErr').textContent), null, 3000), 'senha curta mostra o aviso em português na própria janela');
+    await page.fill('#acPass', 'senha-forte-123'); await page.fill('#acName', 'Dona ' + user);
+    await page.click('#acGo');
+    check(await until(page, () => document.getElementById('landing').hidden && !document.getElementById('acctDlg').open, null, 4000), 'criar a conta fecha a janela e leva à entrada');
+    check(await page.evaluate((u) => document.getElementById('name').readOnly && document.getElementById('name').value === 'Dona ' + u && !document.getElementById('acctChip').hidden, user), 'o nome vira o da conta (travado) e aparece “Conta: …”');
+    await page.fill('#code', code);
+
+    const guest = await openPeer(browser, 'Visitante ' + user, code);
+    await page.click('#joinBtn');
+    await page.waitForSelector('#room:not([hidden])');
+    check(await until(page, () => window.__resenha.S.peers.size === 1 && window.__resenha.S.name.startsWith('Dona'), null, 8000), 'a conta entra na sala com o nome da conta');
+    check(await until(page, () => { const g = [...document.querySelectorAll('[data-guest]')]; return g.length === 1 && /Visitante/.test(g[0].textContent); }, null, 5000), 'na tela de quem tem conta, só o convidado leva a marca');
+    check(await until(guest.page, () => { const t = [...document.querySelectorAll('[data-guest]')]; return t.some((x) => /você/.test(x.textContent)) && !t.some((x) => /Dona/.test(x.textContent)); }, null, 5000), 'o convidado vê a si mesmo marcado, e a conta dos outros sem marca');
+    check(await page.evaluate(() => window.__resenha.S.peers.values().next().value.acct === false), 'o app sabe quem é convidado');
+    await guest.ctx.close();
+
+    // volta ao navegador: a sessão fica guardada
+    await page.close();
+    const p2 = await ctx.newPage(); await p2.goto(BASE + '/');
+    check(await p2.evaluate(() => document.getElementById('landAcctKicker').textContent === 'Sua conta' && /Entrar como Dona/.test(document.getElementById('landAcctText').textContent)), 'ao reabrir, a tela inicial já reconhece a conta');
+    await p2.click('#landAccount', { position: { x: 900, y: 300 } });
+    check(await until(p2, () => document.getElementById('landing').hidden && !document.getElementById('lobby').inert, null, 3000), 'com a conta guardada, “Minha conta” entra direto');
+    await p2.click('#lobbyBack');
+    await p2.click('#landGuest', { position: { x: 120, y: 300 } });
+    check(await until(p2, () => document.getElementById('landing').hidden, null, 3000) && await p2.evaluate(() => !document.getElementById('name').readOnly && !document.getElementById('acctChip').hidden === false), '“Entrar rápido” com conta guardada entra como convidado (nome livre)');
+    await p2.click('#lobbyBack');
+    check(await p2.evaluate(() => /Entrar como Dona/.test(document.getElementById('landAcctText').textContent) && document.getElementById('name').readOnly), 'voltar ao início traz a conta de volta');
+    await p2.click('#landAccount', { position: { x: 900, y: 300 } });
+    await until(p2, () => document.getElementById('landing').hidden, null, 3000);
+    await p2.click('#acctOut');
+    check(await p2.evaluate(() => document.getElementById('acctChip').hidden && !document.getElementById('name').readOnly) && !(await p2.evaluate(() => localStorage.getItem('resenha.acct'))), '“Sair da conta” limpa a sessão do aparelho');
+
+    // login em outro aparelho
+    await p2.click('#lobbyBack'); await p2.click('#landAccount', { position: { x: 900, y: 300 } });
+    await p2.fill('#acUser', user.toUpperCase()); await p2.fill('#acPass', 'errada-errada'); await p2.click('#acGo');
+    check(await until(p2, () => /incorretos/.test(document.getElementById('acErr').textContent), null, 3000), 'login com senha errada mostra “Usuário ou senha incorretos.”');
+    await p2.fill('#acPass', 'senha-forte-123'); await p2.click('#acGo');
+    check(await until(p2, () => document.getElementById('landing').hidden && document.getElementById('name').readOnly, null, 4000), 'login com a senha certa entra na conta');
+    check(errors.length === 0, 'sem erros no console', errors.join(' | '));
+    await ctx.close();
+  } finally { await browser.close(); }
+}
+
+
+async function gifServerTests() {
+  console.log('\n== Servidor: foto GIF da conta ==');
+  const P = PORT + 153;
+  let srv = await startServer({}, P, true);
+  const up = (token, body) => fetch(`http://127.0.0.1:${P}/api/conta/avatar`, { method: 'POST', headers: { 'content-type': 'image/gif', ...(token ? { authorization: 'Bearer ' + token } : {}) }, body }).then(async (r) => ({ status: r.status, ...(await r.json().catch(() => ({}))) }));
+  try {
+    const A = await api(P, 'registrar', { user: 'gifa', pass: 'senha-bem-boa' });
+    const gif = makeGif(64, 48, [[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+    check(gif.length > 100 && gif.length < 20000, `GIF de teste gerado (${gif.length} bytes)`);
+    check((await up('', gif)).status === 401, 'sem sessão, não dá para enviar GIF');
+    const r1 = await up(A.token, gif);
+    check(r1.status === 200 && r1.gif === 1, 'GIF válido é aceito e ganha versão 1');
+    const g = await fetch(`http://127.0.0.1:${P}/api/avatar/${A.me.id}?v=1`);
+    const body = Buffer.from(await g.arrayBuffer());
+    check(g.status === 200 && g.headers.get('content-type') === 'image/gif' && body.equals(gif), 'o GIF volta idêntico, como image/gif');
+    check(/immutable/.test(g.headers.get('cache-control')) && g.headers.get('x-content-type-options') === 'nosniff' && g.headers.get('access-control-allow-origin') === '*', 'vem com cache longo, nosniff e CORS');
+    check((await fetch(`http://127.0.0.1:${P}/api/avatar/99999`)).status === 404, 'conta sem GIF dá 404');
+    check((await up(A.token, gif)).status === 429, 'dois envios seguidos são segurados (3 s entre envios)');
+    await sleep(3100);
+    check((await up(A.token, Buffer.from('<svg onload=alert(1)>'.padEnd(40)))).err === 'gif-invalido', 'arquivo que não é GIF é recusado');
+    await sleep(3100);
+    check((await up(A.token, gif.subarray(0, gif.length - 5))).err === 'gif-invalido', 'GIF cortado no meio é recusado');
+    await sleep(3100);
+    check((await up(A.token, makeGif(600, 10, [[1, 2, 3]]))).err === 'gif-grande', 'GIF com mais de 512 pixels de lado é recusado');
+    await sleep(3100);
+    check((await up(A.token, Buffer.concat([gif.subarray(0, gif.length - 1), Buffer.alloc(520 * 1024), Buffer.from([0x3b])]))).status === 413, 'GIF com mais de 500 KB é recusado');
+    check((await api(P, 'eu', undefined, A.token)).me.gif === 1, 'a conta guarda a versão atual do GIF (1)');
+
+    // quem está na sala é avisado
+    const a = await raw('sala-gif', 'x', undefined, P, { token: A.token });
+    const wa = await a.next((m) => m.t === 'welcome');
+    const o = await raw('sala-gif', 'Outro', undefined, P);
+    const wo = await o.next((m) => m.t === 'welcome');
+    check(wo.peers[0].uid === A.me.id && wo.peers[0].gif === 1, 'quem entra depois recebe o código do GIF de quem tem conta');
+    await sleep(3100);
+    const gif2 = makeGif(32, 32, [[9, 9, 9], [200, 200, 0]]);
+    const pr = o.next((m) => m.t === 'avatar' && m.id === wa.id);
+    await up(A.token, gif2);
+    check((await pr).gif === 2, 'trocar o GIF avisa todo mundo da sala na hora (versão 2)');
+    await sleep(3100);
+    const pr2 = o.next((m) => m.t === 'avatar' && m.id === wa.id && m.gif === 0);
+    check((await api(P, 'avatar-remover', {}, A.token)).gif === 0, 'remover o GIF responde versão 0');
+    { const m2 = await pr2, st = (await fetch(`http://127.0.0.1:${P}/api/avatar/${A.me.id}`)).status; check(m2.gif === 0 && st === 404, 'remover avisa a sala e o arquivo some', JSON.stringify([m2, st])); }
+    await sleep(3100);
+    await up(A.token, gif);
+    const dir = srv.dataDir; srv.kill(); await sleep(500);
+    srv = await startServer({ DATA_DIR: dir }, P, true);
+    const again = await fetch(`http://127.0.0.1:${P}/api/avatar/${A.me.id}`);
+    check(again.status === 200 && Buffer.from(await again.arrayBuffer()).equals(gif), 'depois de reiniciar o servidor, o GIF continua lá');
+  } finally { srv.kill(); }
+}
+
+async function gifBrowserTests() {
+  console.log('\n== Foto GIF no navegador ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
+  try {
+    const gifPath = path.join(require('os').tmpdir(), `resenha-teste-${process.pid}.gif`);
+    fs.writeFileSync(gifPath, makeGif(48, 48, [[255, 80, 80], [80, 80, 255]]));
+    const code = 'gif-' + Math.floor(Math.random() * 9000 + 1000);
+    const user = 'g' + Math.floor(Math.random() * 90000 + 10000);
+    const ctx = await browser.rawContext({ permissions: ['camera', 'microphone'], viewport: { width: 1100, height: 700 } });
+    await ctx.addInitScript(stubScreen);
+    const page = await ctx.newPage();
+    const errors = []; page.on('pageerror', (e) => errors.push(String(e)));
+    await page.goto(BASE + '/');
+    // Sem conta, o GIF vira só o primeiro quadro
+    await page.click('#landGuest', { position: { x: 120, y: 300 } });
+    await page.setInputFiles('#fileAvatar', gifPath);
+    check(await until(page, () => /primeiro quadro/.test(document.getElementById('toast').textContent), null, 4000), 'sem conta, o GIF não anima e o app avisa');
+    await page.evaluate(() => document.getElementById('settings').showModal());
+    await page.click('#btnAvatarClear'); await page.evaluate(() => document.getElementById('settings').close());
+    await page.click('#lobbyBack');
+    // Com conta
+    await page.click('#landAccount', { position: { x: 900, y: 300 } }); await page.click('#tabNew');
+    await page.fill('#acUser', user); await page.fill('#acPass', 'senha-forte-123'); await page.click('#acGo');
+    await until(page, () => document.getElementById('landing').hidden, null, 4000);
+    await page.setInputFiles('#fileAvatar', gifPath);
+    check(await until(page, () => /GIF enviado/.test(document.getElementById('toast').textContent), null, 5000), 'com conta, o GIF é enviado ao servidor');
+    check(await until(page, () => document.getElementById('lobbyAvatar').classList.contains('gifav'), null, 5000), 'a prévia mostra o GIF (quadro parado)');
+    await page.fill('#code', code);
+    const guest = await openPeer(browser, 'Visitante', code);
+    await page.click('#joinBtn');
+    await page.waitForSelector('#room:not([hidden])');
+    const probe = (pg) => pg.evaluate(() => {
+      const av = document.querySelector('.avatar.gifav'); const tile = av && av.closest('.tile');
+      if (!av) return null;
+      const bg = () => getComputedStyle(av).backgroundImage;
+      const quiet = bg();
+      tile.classList.add('speaking'); const talk = bg(); tile.classList.remove('speaking');
+      return { cls: av.className, quiet, talk };
+    });
+    check(await until(guest.page, () => !!document.querySelector('.avatar.gifav'), null, 8000), 'o convidado vê a foto GIF de quem tem conta');
+    const pr = await probe(guest.page);
+    check(!!pr && /^url\("blob:/.test(pr.quiet) && /\/api\/avatar\/\d+\?v=1/.test(pr.talk), 'calado: quadro parado (blob); falando: o GIF animado do servidor', JSON.stringify(pr));
+    const mine = await page.evaluate(() => { const av = document.querySelector('.tile:not(.remote) .avatar'); return av && av.className; });
+    check(/gifav/.test(mine || ''), 'a própria pessoa também vê o seu GIF');
+    // remover
+    await page.click('#btnSettings').catch(() => {});
+    check(errors.length === 0, 'sem erros no console', errors.join(' | '));
+    await guest.ctx.close(); await ctx.close();
+    fs.unlinkSync(gifPath);
+  } finally { await browser.close(); }
+}
+
+
+async function adminTests() {
+  console.log('\n== Painel de administração e insígnias ==');
+  const P = PORT + 154, AP = PORT + 155, PW = 'senha-do-painel-123';
+  let srv = await startServer({ ADMIN_PASSWORD: PW, ADMIN_PORT: String(AP) }, P, true);
+  const A = (route, body, cookie, extra) => fetch(`http://127.0.0.1:${AP}/api/${route}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...(extra || {}) }, body: body === undefined ? undefined : JSON.stringify(body) }).then(async (r) => ({ status: r.status, cookie: (r.headers.get('set-cookie') || '').split(';')[0], ...(await r.json().catch(() => ({}))) }));
+  try {
+    check((await fetch(`http://127.0.0.1:${AP}/`)).status === 200, 'o painel responde na porta separada');
+    check((await fetch(`http://127.0.0.1:${P}/`).then((r) => r.text())).indexOf('Administração') < 0 && (await fetch(`http://127.0.0.1:${P}/api/estado`)).status === 404, 'o painel NÃO existe na porta pública do site');
+    check((await A('estado')).status === 401, 'sem entrar, o painel não mostra nada');
+    check((await A('insignia-criar', { emoji: '🏆', nome: 'x' })).status === 401, 'sem entrar, não dá para criar insígnia');
+    const wrong = await A('entrar', { senha: 'errada' });
+    check(wrong.status === 401 && !wrong.cookie, 'senha errada do painel não entra');
+    const ok = await A('entrar', { senha: PW });
+    check(ok.status === 200 && /^adm=/.test(ok.cookie), 'senha certa entra e entrega o cookie');
+    const ck = ok.cookie;
+    const hdr = await fetch(`http://127.0.0.1:${AP}/api/entrar`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ senha: PW }) });
+    check(/HttpOnly/i.test(hdr.headers.get('set-cookie')) && /SameSite=Strict/i.test(hdr.headers.get('set-cookie')), 'o cookie é HttpOnly e SameSite=Strict');
+    check((await A('insignia-criar', { emoji: '🏆', nome: 'Fundador' }, ck, { origin: 'http://evil.example' })).status === 403, 'pedido vindo de outro site é recusado');
+
+    const u1 = await api(P, 'registrar', { user: 'maria', pass: 'senha-bem-boa', name: 'Maria' });
+    const u2 = await api(P, 'registrar', { user: 'joao', pass: 'senha-bem-boa', name: 'João' });
+    check((await A('insignia-criar', { emoji: 'abc', nome: 'x' }, ck)).err === 'emoji-invalido', 'só aceita emoji de verdade (texto comum é recusado)');
+    check((await A('insignia-criar', { emoji: '<b>🏆', nome: 'x' }, ck)).err === 'emoji-invalido', 'emoji com símbolos de HTML é recusado');
+    check((await A('insignia-criar', { emoji: '🏆', nome: '   ' }, ck)).err === 'nome-invalido', 'insígnia sem nome é recusada');
+    const c1 = await A('insignia-criar', { emoji: '🏆', nome: 'Fundador' }, ck);
+    check(c1.status === 200 && c1.badges.length === 1 && c1.badges[0].e === '🏆' && c1.users.length === 2, 'criar insígnia funciona e devolve a lista');
+    check((await A('insignia-criar', { emoji: '🎮', nome: 'FUNDADOR' }, ck)).err === 'insignia-existe', 'nome de insígnia repetido é recusado');
+    const c2 = await A('insignia-criar', { emoji: '🎮', nome: 'Gamer' }, ck);
+    const bid1 = c1.badges[0].id, bid2 = c2.badges.find((b) => b.n === 'Gamer').id;
+
+    // ao vivo: quem está na sala recebe a insígnia na hora
+    const m = await raw('sala-bdg', 'x', undefined, P, { token: u1.token });
+    const wm = await m.next((x) => x.t === 'welcome');
+    const g = await raw('sala-bdg', 'Visitante', undefined, P);
+    const wg = await g.next((x) => x.t === 'welcome');
+    check(Array.isArray(wm.badges) && wm.badges.length === 0 && wg.peers[0].badges.length === 0, 'sem insígnia, a lista vem vazia');
+    const live = g.next((x) => x.t === 'badges' && x.id === wm.id && x.badges.length === 1);
+    const liveSelf = m.next((x) => x.t === 'badges' && x.id === wm.id && x.badges.length === 1);
+    const d = await A('dar', { uid: u1.me.id, bid: bid1 }, ck);
+    check(d.status === 200 && d.users.find((u) => u.user === 'maria').badges.includes(bid1), 'dar insígnia funciona');
+    const lv = await live;
+    check(lv.badges[0].e === '🏆' && lv.badges[0].n === 'Fundador', 'os outros da sala recebem a insígnia na hora (emoji + nome)');
+    check((await liveSelf).badges.length === 1, 'a própria pessoa também recebe');
+    await A('dar', { uid: u1.me.id, bid: bid2 }, ck);
+    const late = await raw('sala-bdg', 'Tarde', undefined, P);
+    const wl = await late.next((x) => x.t === 'welcome');
+    check(wl.peers.find((p) => p.id === wm.id).badges.map((b) => b.n).join() === 'Fundador,Gamer', 'quem entra depois já vê as insígnias (na ordem em que foram dadas)');
+    check((await api(P, 'eu', undefined, u1.token)).me.badges.length === 2, 'a conta vê as próprias insígnias ao abrir o app');
+    check((await A('dar', { uid: 9999, bid: bid1 }, ck)).err === 'nao-existe', 'dar para conta que não existe é recusado');
+    const t1 = g.next((x) => x.t === 'badges' && x.id === wm.id && x.badges.length === 1);
+    await A('tirar', { uid: u1.me.id, bid: bid2 }, ck);
+    check((await t1).badges[0].n === 'Fundador', 'tirar insígnia avisa a sala');
+    const t2 = g.next((x) => x.t === 'badges' && x.id === wm.id && x.badges.length === 0);
+    const del = await A('insignia-apagar', { bid: bid1 }, ck);
+    check(del.badges.length === 1 && (await t2), 'apagar a insígnia tira de todo mundo, ao vivo');
+
+    // nome
+    const rn = g.next((x) => x.t === 'rename' && x.id === wm.id);
+    check((await A('nome', { uid: u1.me.id, nome: 'Maria Souza' }, ck)).status === 200 && (await rn).name === 'Maria Souza', 'renomear pelo painel atualiza a sala');
+
+    // senha, ban e apagar
+    check((await A('senha', { uid: u2.me.id, senha: 'curta' }, ck)).err === 'senha-fraca', 'nova senha curta é recusada');
+    check((await A('senha', { uid: u2.me.id, senha: 'senha-nova-1234' }, ck)).status === 200 && (await api(P, 'eu', undefined, u2.token)).status === 401 && (await api(P, 'entrar', { user: 'joao', pass: 'senha-nova-1234' })).status === 200, 'nova senha pelo painel derruba as sessões antigas e vale para entrar');
+    const kicked = m.next((x) => x.t === 'error' && x.code === 'sessao-invalida');
+    check((await A('banir', { uid: u1.me.id, on: true }, ck)).users.find((u) => u.user === 'maria').banned === true && !!(await kicked), 'banir derruba a pessoa da sala na hora');
+    check((await api(P, 'entrar', { user: 'maria', pass: 'senha-bem-boa' })).status === 401 && (await api(P, 'eu', undefined, u1.token)).status === 401, 'conta banida não entra nem com a sessão antiga');
+    await A('banir', { uid: u1.me.id, on: false }, ck);
+    check((await api(P, 'entrar', { user: 'maria', pass: 'senha-bem-boa' })).status === 200, 'desbanir libera de novo');
+    const ap = await A('apagar', { uid: u2.me.id }, ck);
+    check(ap.users.length === 1 && (await api(P, 'entrar', { user: 'joao', pass: 'senha-nova-1234' })).status === 401, 'apagar a conta tira ela do banco');
+    const g2 = await raw('sala-bdg2', 'João', undefined, P);
+    check((await g2.next((x) => x.t === 'welcome' || x.t === 'error')).t === 'welcome', 'depois de apagada, o nome volta a ficar livre para convidados');
+
+    // sair e freio
+    await A('sair', {}, ck);
+    check((await A('estado', undefined, ck)).status === 401, 'sair invalida o cookie');
+    for (let i = 0; i < 5; i++) await A('entrar', { senha: 'chute' + i });
+    check((await A('entrar', { senha: PW })).status === 429, 'depois de 5 senhas erradas o painel trava por uns minutos');
+
+    // sobrevive a reinício
+    const dir = srv.dataDir; srv.kill(); await sleep(500);
+    srv = await startServer({ DATA_DIR: dir, ADMIN_PASSWORD: PW, ADMIN_PORT: String(AP) }, P, true);
+    check((await api(P, 'entrar', { user: 'maria', pass: 'senha-bem-boa' })).me.name === 'Maria Souza', 'depois de reiniciar, nome e contas continuam');
+  } finally { srv.kill(); }
+  // sem senha ou com senha curta: painel desligado
+  const P2 = PORT + 156;
+  const s2 = await startServer({ ADMIN_PORT: String(PORT + 157) }, P2, true);
+  try { check(await fetch(`http://127.0.0.1:${PORT + 157}/`).then(() => false, () => true), 'sem ADMIN_PASSWORD o painel simplesmente não liga'); } finally { s2.kill(); }
+  const P3 = PORT + 158;
+  const s3 = await startServer({ ADMIN_PASSWORD: 'curta', ADMIN_PORT: String(PORT + 159) }, P3, true);
+  try { check(await fetch(`http://127.0.0.1:${PORT + 159}/`).then(() => false, () => true), 'senha de painel curta demais: o painel não liga'); } finally { s3.kill(); }
+}
+
+async function badgeBrowserTests() {
+  console.log('\n== Insígnias no navegador ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const P = PORT + 160, AP = PORT + 161, PW = 'senha-do-painel-123';
+  const srv = await startServer({ ADMIN_PASSWORD: PW, ADMIN_PORT: String(AP) }, P, true);
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
+  try {
+    const url = `http://127.0.0.1:${P}`;
+    const user = 'b' + Math.floor(Math.random() * 90000 + 10000);
+    const ctx = await browser.rawContext({ permissions: ['camera', 'microphone'], viewport: { width: 1100, height: 700 } });
+    await ctx.addInitScript(stubScreen);
+    const page = await ctx.newPage();
+    const errors = []; page.on('pageerror', (e) => errors.push(String(e)));
+    await page.goto(url + '/');
+    await page.click('#landAccount', { position: { x: 900, y: 300 } }); await page.click('#tabNew');
+    await page.fill('#acUser', user); await page.fill('#acPass', 'senha-forte-123'); await page.click('#acGo');
+    await until(page, () => document.getElementById('landing').hidden, null, 4000);
+    await page.fill('#code', 'bdg-sala');
+    const gctx = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1100, height: 700 } });
+    const guest = await gctx.newPage();
+    await guest.goto(url + '/#bdg-sala'); await guest.fill('#name', 'Visitante'); await guest.click('#joinBtn');
+    await page.click('#joinBtn'); await page.waitForSelector('#room:not([hidden])');
+    await until(guest, () => document.querySelectorAll('.tile').length >= 2, null, 8000);
+
+    // painel de verdade, no navegador
+    const adm = await (await browser.newContext({ viewport: { width: 1100, height: 800 } })).newPage();
+    const aerr = []; adm.on('pageerror', (e) => aerr.push(String(e)));
+    await adm.goto(`http://127.0.0.1:${AP}/`);
+    check(await until(adm, () => !document.getElementById('login').classList.contains('hide'), null, 4000), 'o painel abre pedindo a senha');
+    await adm.fill('#pw', 'errada-errada'); await adm.click('#fLogin button');
+    check(await until(adm, () => /Senha errada/.test(document.getElementById('lmsg').textContent), null, 3000), 'senha errada mostra o aviso');
+    await adm.fill('#pw', PW); await adm.click('#fLogin button');
+    check(await until(adm, () => !document.getElementById('app').classList.contains('hide'), null, 4000), 'senha certa abre o painel');
+    await adm.fill('#bEmoji', '🏆'); await adm.fill('#bName', 'Fundador <b>x</b>'); await adm.click('#fBadge button');
+    check(await until(adm, () => /Fundador/.test(document.getElementById('badges').textContent), null, 4000), 'criar insígnia pelo painel aparece na lista');
+    check(await adm.evaluate(() => !document.querySelector('#badges b') && document.getElementById('badges').textContent.includes('Fundador bx/b')), 'nome com HTML perde os símbolos < > e nunca vira HTML');
+    check(await until(adm, (u) => [...document.querySelectorAll('#rows tr')].some((r) => r.textContent.includes('@' + u)), user, 4000), 'a conta nova aparece em “Pessoas”');
+    await adm.evaluate((u) => { const row = [...document.querySelectorAll('#rows tr')].find((r) => r.textContent.includes('@' + u)); const sel = row.querySelector('select'); sel.value = sel.options[1].value; sel.dispatchEvent(new Event('change')); }, user);
+    check(await until(adm, (u) => [...document.querySelectorAll('#rows tr')].some((r) => r.textContent.includes('@' + u) && r.querySelector('.chip')), user, 4000), 'dar a insígnia pelo painel funciona');
+
+    check(await until(guest, () => !!document.querySelector('.bdg'), null, 6000), 'na sala, o convidado vê o emoji ao lado do nome, ao vivo');
+    const info = await guest.evaluate(() => { const b = document.querySelector('.bdg'); return { t: b.textContent, title: b.title, inLabel: !!b.closest('.label, .tlabel, [class*=label]') || !!b.parentElement }; });
+    check(info.t === '🏆' && info.title === 'Fundador bx/b', 'o emoji tem o nome da insígnia como texto de hover (title)', JSON.stringify(info));
+    check(await until(page, () => !!document.querySelector('.bdg'), null, 4000), 'a própria pessoa vê a sua insígnia');
+    await page.evaluate(() => { document.getElementById('volDlg') && 0; });
+    // banir derruba da sala
+    await adm.evaluate((u) => { const row = [...document.querySelectorAll('#rows tr')].find((r) => r.textContent.includes('@' + u)); [...row.querySelectorAll('button')].find((b) => b.textContent === 'Banir').click(); }, user);
+    check(await until(page, () => document.getElementById('room').hidden || /sess/i.test(document.getElementById('toast').textContent), null, 6000), 'banir pelo painel tira a pessoa da sala');
+    check(errors.length === 0 && aerr.length === 0, 'sem erros no console do app e do painel', errors.concat(aerr).join(' | '));
+    await ctx.close(); await gctx.close();
+  } finally { await browser.close(); srv.kill(); }
+}
+
+
+async function ponkanTests() {
+  console.log('\n== Ponkan (contas pelo Discord) ==');
+  const P = PORT + 170, BP = PORT + 171, KEY = 'chave-do-ponkan-0123456789-abcdef';
+  const srv = await startServer({ BOT_KEY: KEY, ADMIN_PORT: String(BP), REGISTRO: 'fechado' }, P, true);
+  const bot = (route, body, key) => fetch(`http://127.0.0.1:${BP}/bot/${route}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(key === null ? {} : { 'x-bot-key': key || KEY }) }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, ...(await r.json().catch(() => ({}))) }));
+  try {
+    check((await bot('conta', { discord_id: '123456789012345678', user: 'ana' }, null)).status === 401, 'sem a chave do bot, as rotas do Ponkan respondem 401');
+    check((await bot('conta', { discord_id: '123456789012345678', user: 'ana' }, 'chave-errada-chave-errada-chave')).status === 401, 'com chave errada, também 401');
+    check([404, 405].includes((await fetch(`http://127.0.0.1:${P}/bot/conta`, { method: 'POST', headers: { 'x-bot-key': KEY }, body: JSON.stringify({ discord_id: '12345678901', user: 'intruso' }) })).status), 'as rotas do bot NÃO existem na porta pública');
+    check((await fetch(`http://127.0.0.1:${BP}/api/estado`).then((r) => r.status)) === 401, 'o painel não entra só porque o bot está ligado (sem ADMIN_PASSWORD ninguém loga nele)');
+    check((await api(P, 'registrar', { user: 'solta', pass: 'senha-bem-boa' })).err === 'registro-fechado', 'com REGISTRO=fechado só o Ponkan cria contas');
+    const c = await bot('conta', { discord_id: '123456789012345678', user: 'Ana' });
+    check(c.status === 200 && c.user === 'ana' && /^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(c.code) && c.ttlMin === 60, 'criar conta pelo bot devolve usuário e código');
+    check((await bot('conta', { discord_id: '123456789012345678', user: 'ana2' })).err === 'ja-tem-conta', 'um Discord só tem uma conta');
+    check((await bot('conta', { discord_id: 'abc', user: 'x1234' })).status === 400, 'discord_id torto é recusado');
+    const dbBytes = fs.readdirSync(srv.dataDir).map((f) => fs.readFileSync(path.join(srv.dataDir, f))).reduce((a, b) => Buffer.concat([a, b]), Buffer.alloc(0));
+    check(!dbBytes.includes(c.code.replace('-', '')), 'o código não fica guardado em texto no banco');
+    // convidado não pode usar o nome da conta criada pelo bot
+    const g = await raw('sala-bot', 'Ana', undefined, P);
+    check((await g.next((m) => m.t === 'error' || m.t === 'welcome')).code === 'nome-reservado', 'o nome da conta criada pelo Ponkan já fica protegido');
+    // tentativas de adivinhar o código
+    let last;
+    for (let i = 0; i < 9; i++) last = await api(P, 'ativar', { user: 'ana', code: 'AAAA-AAA' + i, pass: 'senha-bem-boa' });
+    check(last.err === 'muitas-tentativas', 'depois de 8 códigos errados, a ativação trava por uns minutos');
+    const ok = await api(P, 'ativar', { user: 'ana', code: c.code, pass: 'senha-bem-boa' });
+    check(ok.err === 'muitas-tentativas', 'e trava mesmo com o código certo (freio contra adivinhação)');
+  } finally { srv.kill(); }
+
+  // Módulo Python do Ponkan contra um servidor de verdade
+  const py = (() => { try { return require('child_process').spawnSync('python3', ['--version']).status === 0; } catch { return false; } })();
+  if (!py) { console.log('  python3 não encontrado; pulando o módulo do Ponkan'); return; }
+  const P2 = PORT + 172, BP2 = PORT + 173;
+  const s2 = await startServer({ BOT_KEY: KEY, ADMIN_PORT: String(BP2) }, P2, true);
+  try {
+    const r = require('child_process').spawnSync('python3', ['-I', path.join(__dirname, 'ponkan_test.py')], {
+      env: { PATH: process.env.PATH, PUB_PORT: String(P2), BOT_PORT: String(BP2), RESENHA_URL: `http://127.0.0.1:${BP2}`, RESENHA_BOT_KEY: KEY, BADGE_ROLES: '900000000000000001:🏆:Fundador;900000000000000002:🎮:Gamer', PYTHONIOENCODING: 'utf-8' },
+      encoding: 'utf8', timeout: 60000,
+    });
+    const lines = String(r.stdout || '').split('\n').filter(Boolean);
+    for (const l of lines) check(l.startsWith('ok - '), l.replace(/^(ok|FALHA) - /, ''));
+    check(r.status === 0 && lines.length >= 22, `o script do Ponkan rodou até o fim (${lines.length} verificações)`, String(r.stderr || '').slice(-400));
+  } finally { s2.kill(); }
+}
+
+
+async function ponkanBrowserTests() {
+  console.log('\n== Aba “Tenho um código” no navegador ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const P = PORT + 174, BP = PORT + 175, KEY = 'chave-do-ponkan-0123456789-abcdef';
+  const srv = await startServer({ BOT_KEY: KEY, ADMIN_PORT: String(BP) }, P, true);
+  const browser = await chromium.launch();
+  try {
+    const mk = (u) => fetch(`http://127.0.0.1:${BP}/bot/conta`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-bot-key': KEY }, body: JSON.stringify({ discord_id: String(900000000000000000n + BigInt(Math.floor(Math.random() * 1e9))), user: u }) }).then((r) => r.json());
+    const ctx = await browser.rawContext({ viewport: { width: 900, height: 640 } });
+    const page = await ctx.newPage();
+    const errors = []; page.on('pageerror', (e) => errors.push(String(e)));
+    await page.goto(`http://127.0.0.1:${P}/`);
+    await page.click('#landAccount', { position: { x: 800, y: 300 } }); await page.click('#tabCode');
+    check(await page.evaluate(() => !document.getElementById('acCodeBox').hidden && document.getElementById('acGo').textContent === 'Salvar senha e entrar' && document.getElementById('acNameBox').hidden), 'a aba “Tenho um código” mostra o campo do código');
+    const c = await mk('zeca');
+    await page.fill('#acUser', 'zeca'); await page.fill('#acCode', 'AAAA-BBBB'); await page.fill('#acPass', 'minha-senha-123'); await page.click('#acGo');
+    check(await until(page, () => /Código errado/.test(document.getElementById('acErr').textContent), null, 3000), 'código errado mostra o aviso e manda pedir outro');
+    await page.fill('#acCode', c.code.toLowerCase()); await page.click('#acGo');
+    check(await until(page, () => document.getElementById('landing').hidden && document.getElementById('name').readOnly && document.getElementById('name').value === 'zeca', null, 4000), 'código certo: define a senha e já entra na conta');
+    check(errors.length === 0, 'sem erros no console', errors.join(' | '));
+    await ctx.close();
+  } finally { await browser.close(); srv.kill(); }
+}
+
+async function profileTests() {
+  console.log('\n== Foto de perfil (escolher do computador) ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
+  try {
+    const wide = await makePng(browser, 'wide'), green = await makePng(browser, 'green'), transp = await makePng(browser, 'transparent');
+    const code = 'foto-' + Math.floor(Math.random() * 90000);
+    const stored = (pg) => pg.evaluate(() => { try { return JSON.parse(localStorage.getItem('resenha.avatar') || '""'); } catch { return ''; } });
+
+    // ---- escolher na tela de entrada, antes de entrar
+    let lobbyOk = false;
+    const A = await openPeer(browser, 'Ana', code, false, null, null, async (pg) => {
+      check(await pg.evaluate(() => { const b = document.getElementById('lobbyAvatar'); return !!b && b.offsetParent !== null; }), 'a tela de entrada tem o botão de foto');
+      await pg.setInputFiles('#fileAvatar', wide);
+      lobbyOk = await until(pg, () => !!localStorage.getItem('resenha.avatar') && document.getElementById('lobbyAvatar').classList.contains('photo'), null, 6000);
+    });
+    check(lobbyOk, 'escolher uma imagem na tela de entrada mostra a foto no botão e guarda no computador');
+    let av = await stored(A.page);
+    check(/^data:image\/jpeg;base64,/.test(av) && av.length <= 24000, 'a foto é reduzida para um JPEG pequeno', `${av.length} caracteres`);
+    const p1 = await pixel(A.page, av, 15, 80), p2 = await pixel(A.page, av, 145, 80), dim = await A.page.evaluate(async (u) => { const im = new Image(); im.src = u; await im.decode(); return [im.width, im.height]; }, av);
+    check(dim[0] === dim[1] && dim[0] <= 160, 'o resultado é quadrado e de até 160 pixels', JSON.stringify(dim));
+    check(p1[0] > 200 && p1[2] < 80 && p2[2] > 200 && p2[0] < 80, 'imagem larga é recortada no centro (metade vermelha, metade azul)', JSON.stringify([p1, p2]));
+    check(await A.page.evaluate((id) => { const t = window.__resenha.tiles.get('me'); return t.avatar.classList.contains('photo') && /url\(/.test(t.avatar.style.background); }), 'a foto aparece no próprio bloco');
+
+    // ---- quem entra depois vê a foto
+    const B = await openPeer(browser, 'Bruno', code, false, { hideIdle: true });
+    for (const p of [A, B]) await p.page.waitForFunction(() => window.__resenha.S.peers.size === 1, null, { timeout: 15000 });
+    check(await until(B.page, ([id, a]) => { const p = window.__resenha.S.peers.get(id); return !!p && p.avatar === a; }, [A.id, av], 6000), 'quem entra depois recebe a foto de quem já estava');
+    check(await B.page.evaluate((id) => { const t = window.__resenha.tiles.get(id); return t.avatar.classList.contains('photo') && /url\(/.test(t.avatar.style.background); }, A.id) || await B.page.evaluate(() => !!document.querySelector('#voiceBar .pa.photo')), 'a foto aparece no bloco (ou no nome, para quem está só no microfone)');
+    check(await until(B.page, () => !!document.querySelector('#voiceBar .pa.photo'), null, 4000), 'quem fica só no microfone aparece na faixa de nomes com a foto');
+
+    // ---- trocar pelo diálogo de ajustes; os outros veem na hora
+    await A.page.click('#bSet'); await A.page.waitForFunction(() => document.getElementById('settings').open);
+    check(await A.page.evaluate(() => document.getElementById('avatarPrev').classList.contains('photo') && !document.getElementById('btnAvatarClear').disabled), 'Ajustes mostra a foto atual e deixa remover');
+    await A.page.setInputFiles('#fileAvatar', green);
+    check(await until(A.page, (old) => { const a = localStorage.getItem('resenha.avatar'); return !!a && JSON.parse(a) !== old; }, av, 6000), 'escolher outra imagem em Ajustes troca a foto');
+    const av2 = await stored(A.page);
+    check(await until(B.page, ([id, a]) => window.__resenha.S.peers.get(id).avatar === a, [A.id, av2], 4000), 'os amigos recebem a nova foto na hora');
+    check(await A.page.evaluate(() => document.getElementById('toast').textContent.includes('Foto atualizada')), 'avisa “Foto atualizada”');
+
+    // ---- transparência vira fundo escuro, não preto puro nem quebrado
+    await A.page.setInputFiles('#fileAvatar', transp);
+    check(await until(A.page, (old) => JSON.parse(localStorage.getItem('resenha.avatar')) !== old, av2, 6000), 'imagem transparente também funciona');
+    const pt = await pixel(A.page, await stored(A.page), 80, 80);
+    check(pt[3] === 255 && pt[0] < 70 && pt[2] < 90, 'transparência ganha um fundo escuro', JSON.stringify(pt));
+
+    // ---- arquivos que não servem não mexem na foto
+    const before = await stored(A.page);
+    await A.page.setInputFiles('#fileAvatar', { name: 'carta.txt', mimeType: 'text/plain', buffer: Buffer.from('oi') });
+    check(await until(A.page, () => /imagem/i.test(document.getElementById('toast').textContent), null, 3000), 'arquivo que não é imagem avisa');
+    await A.page.setInputFiles('#fileAvatar', { name: 'quebrada.png', mimeType: 'image/png', buffer: Buffer.from('isto não é um png') });
+    check(await until(A.page, () => /Não consegui abrir/.test(document.getElementById('toast').textContent), null, 4000), 'imagem quebrada avisa');
+    check((await stored(A.page)) === before, 'a foto não muda quando o arquivo não serve');
+
+    // ---- continua depois de fechar e abrir
+    await A.page.evaluate(() => document.getElementById('settings').close());
+    await A.page.reload();
+    check(await A.page.evaluate(() => document.getElementById('lobbyAvatar').classList.contains('photo')), 'depois de reabrir o app a foto continua lá');
+    await A.page.fill('#name', 'Ana'); await A.page.fill('#code', code); await A.page.click('#joinBtn');
+    await A.page.waitForSelector('#room:not([hidden])');
+    const idA2 = await A.page.waitForFunction(() => window.__resenha.S.id, null, { timeout: 8000 }).then((h) => h.jsonValue());
+    check(await until(B.page, ([id, a]) => { const p = window.__resenha.S.peers.get(id); return !!p && p.avatar === a; }, [idA2, before], 8000), 'ao voltar para a sala, a foto é enviada de novo');
+
+    // ---- remover
+    await A.page.click('#bSet'); await A.page.waitForFunction(() => document.getElementById('settings').open);
+    await A.page.click('#btnAvatarClear');
+    check(await until(B.page, (id) => window.__resenha.S.peers.get(id).avatar === '', idA2, 4000), 'remover a foto avisa os amigos');
+    check(await A.page.evaluate(() => localStorage.getItem('resenha.avatar') === null && document.getElementById('btnAvatarClear').disabled && !document.getElementById('avatarPrev').classList.contains('photo')), 'a foto some do computador e do Ajustes');
+    check(await until(B.page, () => ![...document.querySelectorAll('#voiceBar .pa')].some((e) => e.classList.contains('photo')), null, 3000), 'a faixa de nomes volta para a inicial');
+
+    check(A.errors.length === 0 && B.errors.length === 0, 'sem erros na página', A.errors.concat(B.errors).join(' | '));
+  } finally { await browser.close(); }
+}
+
+async function volumeTests() {
+  console.log('\n== Volume de cada pessoa e de cada transmissão ==');
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch { console.log('  playwright não encontrado; pulando'); return; }
+  const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required'] });
+  try {
+    const code = 'vol-' + Math.floor(Math.random() * 90000);
+    const A = await openPeer(browser, 'Ana', code), B = await openPeer(browser, 'Bruno', code);
+    for (const p of [A, B]) await p.page.waitForFunction(() => window.__resenha.S.peers.size === 1, null, { timeout: 15000 });
+    const pg = A.page;
+    const vols = () => pg.evaluate(() => JSON.parse(localStorage.getItem('resenha.prefs') || '{}').vols || {});
+    const tileInfo = (key) => pg.evaluate((k) => { const t = window.__resenha.tiles.get(k); return t ? { v: t.video.volume, g: t.gain ? Number(t.gain.gain.value.toFixed(3)) : null } : null; }, key);
+    const setSlider = (what, value) => pg.evaluate(([w, v]) => { const r = document.querySelector(`#volList input[type=range][data-vol="${w}"]`); r.value = String(v); r.dispatchEvent(new Event('input', { bubbles: true })); }, [what, value]);
+
+    // ---- painel
+    check(await pg.evaluate(() => !!document.getElementById('bVol')), 'a barra tem o botão de volume');
+    await pg.click('#bVol');
+    check(await until(pg, () => document.getElementById('volDlg').open, null, 2000), 'o botão abre o painel de volumes');
+    check(await pg.evaluate(() => document.querySelectorAll('#volList .vol-person').length === 1 && document.querySelectorAll('#volList input[type=range]').length === 1 && /Bruno/.test(document.querySelector('#volList .vol-person').textContent)), 'lista cada pessoa da sala com o volume da voz');
+    check(await pg.evaluate(() => { const r = document.querySelector('#volList input[type=range]'); return r.value === '100' && r.max === '200' && r.min === '0'; }), 'começa em 100% e vai de 0 a 200%');
+
+    // transmissão aparece no painel (que está aberto) como segundo controle
+    await toggleShare(B.page);
+    check(await until(pg, () => document.querySelectorAll('#volList input[type=range]').length === 2, null, 8000), 'quando a pessoa começa a transmitir, aparece o volume da transmissão no painel aberto');
+
+    // ---- voz: até 100% usa o volume do vídeo
+    await setSlider('v', 50);
+    check((await tileInfo(B.id)).v === 0.5 && (await tileInfo(B.id)).g === null, '50% muda o volume do vídeo da pessoa (sem Web Audio)', JSON.stringify(await tileInfo(B.id)));
+    check((await vols()).bruno && (await vols()).bruno.v === 0.5, 'o volume fica salvo pelo nome', JSON.stringify(await vols()));
+    // acima de 100% passa pelo ganho
+    await setSlider('v', 150);
+    const i150 = await tileInfo(B.id);
+    check(i150.v === 1 && i150.g === 1.5, '150% aumenta o som (ganho 1,5)', JSON.stringify(i150));
+    await setSlider('v', 80);
+    const i80 = await tileInfo(B.id);
+    check(i80.g === 0.8 && i80.v === 1, 'depois de aumentar, voltar a 80% continua funcionando (ganho 0,8)', JSON.stringify(i80));
+
+    // ---- transmissão: volume separado da voz
+    const sKey = B.id + ':s';
+    check(await until(pg, (k) => !!window.__resenha.tiles.get(k) && !!window.__resenha.tiles.get(k).video.srcObject, sKey, 10000), 'a transmissão chega (assistindo automático)');
+    await setSlider('s', 30);
+    check((await tileInfo(sKey)).v === 0.3 && (await tileInfo(B.id)).g === 0.8, 'o volume da transmissão é separado do da voz', JSON.stringify([await tileInfo(sKey), await tileInfo(B.id)]));
+    // o som realmente muda: mede o nível na saída do ganho (tom contínuo da transmissão de teste)
+    await setSlider('s', 150);
+    const level = () => pg.evaluate(async (k) => {
+      const t = window.__resenha.tiles.get(k);
+      if (!t.gain) return -1;
+      if (!t.probe) { t.probe = t.gain.context.createAnalyser(); t.probe.fftSize = 2048; t.gain.connect(t.probe); }
+      const buf = new Float32Array(t.probe.fftSize); let acc = 0, n = 0;
+      for (let i = 0; i < 6; i++) { await new Promise((r) => setTimeout(r, 60)); t.probe.getFloatTimeDomainData(buf); let s2 = 0; for (const x of buf) s2 += x * x; acc += Math.sqrt(s2 / buf.length); n++; }
+      return acc / n;
+    }, sKey);
+    await sleep(500);
+    await setSlider('s', 50); await sleep(300); const lo = await level();
+    await setSlider('s', 200); await sleep(300); const hi = await level();
+    const dbg = await pg.evaluate(async (k) => {
+      const t = window.__resenha.tiles.get(k), tr = t.video.srcObject && t.video.srcObject.getAudioTracks();
+      const out = { ctx: t.gain && t.gain.context.state, paused: t.video.paused, muted: t.video.muted, tracks: tr ? tr.map((x) => x.readyState + '/' + x.muted + '/' + x.enabled) : null, vol: t.video.volume, g: t.gain && t.gain.gain.value };
+      if (tr && tr[0]) { // sinal direto da faixa (sem passar pelo ganho)
+        const c = new AudioContext(); const an = c.createAnalyser(); c.createMediaStreamSource(new MediaStream([tr[0]])).connect(an);
+        const buf = new Float32Array(an.fftSize); let acc = 0;
+        for (let i = 0; i < 6; i++) { await new Promise((r) => setTimeout(r, 60)); an.getFloatTimeDomainData(buf); let s2 = 0; for (const x of buf) s2 += x * x; acc += Math.sqrt(s2 / buf.length); }
+        out.trackRms = Number((acc / 6).toFixed(4)); c.close();
+      }
+      return out;
+    }, sKey);
+    check(lo > 0.01 && hi > lo * 3 && hi < lo * 5.5, `o nível do som segue o controle (50% → ${lo.toFixed(3)}, 200% → ${hi.toFixed(3)}, deve ser ~4×)`, JSON.stringify(dbg));
+    // silenciar
+    await pg.evaluate(() => { const c = document.querySelector('#volList input[data-mute="s"]'); c.checked = true; c.dispatchEvent(new Event('change', { bubbles: true })); });
+    check((await tileInfo(sKey)).g === 0 && (await vols()).bruno.ms === true, 'silenciar a transmissão zera o som dela e fica salvo', JSON.stringify(await tileInfo(sKey)));
+    check((await tileInfo(B.id)).g === 0.8, 'e não mexe na voz');
+    await pg.evaluate(() => { const c = document.querySelector('#volList input[data-mute="s"]'); c.checked = false; c.dispatchEvent(new Event('change', { bubbles: true })); });
+    check((await tileInfo(sKey)).g === 2, 'reativar volta ao volume anterior (200%)', JSON.stringify(await tileInfo(sKey)));
+    // dois cliques voltam a 100% e limpam o que estava salvo
+    await setSlider('s', 100);
+    await pg.dblclick('#volList input[data-vol="v"]');
+    check(await pg.evaluate(() => document.querySelector('#volList input[data-vol="v"]').value === '100'), 'dois cliques no controle voltam a 100%');
+    check(JSON.stringify(await vols()) === '{}', 'quando tudo volta a 100% nada fica salvo', JSON.stringify(await vols()));
+
+    // ---- persiste: valores salvos valem ao voltar para a sala
+    await setSlider('v', 170); await setSlider('s', 40);
+    await pg.evaluate(() => document.getElementById('volDlg').close());
+    await pg.reload();
+    await pg.fill('#name', 'Ana'); await pg.fill('#code', code); await pg.click('#joinBtn');
+    await pg.waitForSelector('#room:not([hidden])');
+    const idB = B.id;
+    check(await until(pg, () => [...window.__resenha.S.peers.values()].some((p) => p.name === 'Bruno'), null, 10000), 'voltou para a sala e vê o Bruno');
+    const nb = await pg.evaluate(() => [...window.__resenha.S.peers.values()].find((p) => p.name === 'Bruno').id);
+    check(await until(pg, (id) => { const t = window.__resenha.tiles.get(id); return !!t && !!t.gain && Math.abs(t.gain.gain.value - 1.7) < 0.001; }, nb, 6000), 'ao voltar, o volume salvo da voz (170%) é aplicado sozinho');
+    check(await until(pg, (id) => { const t = window.__resenha.tiles.get(id + ':s'); return !!t && Math.abs(t.video.volume - 0.4) < 0.001; }, nb, 10000), 'e o da transmissão (40%) também');
+
+    // ---- o botão no bloco abre o painel já na pessoa
+    await pg.evaluate(() => document.getElementById('volDlg').open && document.getElementById('volDlg').close());
+    await pg.hover(`.tile.remote:not(.screen)`); await sleep(300);
+    await pg.click('.tile.remote:not(.screen) .vol-btn');
+    check(await until(pg, () => document.getElementById('volDlg').open && document.activeElement && document.activeElement.dataset.vol === 'v', null, 3000), 'o botão no bloco abre o painel com o foco no volume daquela pessoa');
+    check(await pg.evaluate(() => { const r = document.querySelector('#volList .vol-person'); return r.contains(document.activeElement); }), 'e é o controle da pessoa certa');
+
+    check(A.errors.length === 0 && B.errors.length === 0, 'sem erros na página', A.errors.concat(B.errors).join(' | '));
+  } finally { await browser.close(); }
+}
+
 async function bigRoomTests() {
   console.log('\n== Sala com 13 pessoas (7 navegadores reais + 6 membros simulados) ==');
   let chromium;
@@ -1087,13 +2278,19 @@ async function blockedTests() {
   const srv = await startServer();
   try {
     const only = process.env.ONLY || '';
-    if (!only || only === 'server') await serverTests();
+    if (!only || only === 'server') { await serverTests(); await avatarServerTests(); }
+    if (!only || only === 'acct') { await accountServerTests(); await accountBrowserTests(); await gifServerTests(); await gifBrowserTests(); await adminTests(); await badgeBrowserTests(); await ponkanTests(); await ponkanBrowserTests(); }
     if (!only || only === 'turn') await turnTests();
     if (!only || only === 'browser') await browserTests();
     if (!only || only === 'blocked') await blockedTests();
     if (!only || only === 'watch') await watchTests();
     if (!only || only === 'codec') await codecTests();
     if (!only || only === 'feat') await featTests();
+    if (!only || only === 'fs') await fsTests();
+    if (!only || only === 'cursor') await cursorTests();
+    if (!only || only === 'land') await landingTests();
+    if (!only || only === 'prof') await profileTests();
+    if (!only || only === 'vol') await volumeTests();
     if (!only || only === 'big') await bigRoomTests();
     if (!only || only === 'update') await updateTests();
     if (!only || only === 'limit') { await limitServerTests(); await limitBrowserTests(); }

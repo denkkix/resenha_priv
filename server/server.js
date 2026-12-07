@@ -22,6 +22,10 @@ const MAX_CONNS = Number(process.env.MAX_CONNS) || 2000;
 const GRACE_MS = Number(process.env.GRACE_MS) || 6000; // tempo para reconectar sem derrubar a chamada
 const MAX_MSG = 64 * 1024;
 const APP_DIR = path.resolve(process.env.APP_DIR || path.join(__dirname, '..', 'app'));
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+const accMod = require('./accounts');
+const accounts = process.env.CONTAS === 'off' ? null : accMod.open(DATA_DIR);
+const { checkGif, GIF_MAX_BYTES } = accMod;
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 function iceServers() {
@@ -178,9 +182,97 @@ const MIME = {
   '.webmanifest': 'application/manifest+json',
 };
 
+// ---- API de contas (JSON). CORS aberto: o app instalado fala com o servidor de outra origem; a autenticação é por token no cabeçalho, sem cookies.
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-max-age': '600' };
+function json(res, code, obj) { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS }); res.end(JSON.stringify(obj)); }
+function readJSON(req) {
+  return new Promise((ok) => {
+    let n = 0; const chunks = [];
+    req.on('data', (c) => { n += c.length; if (n > 4096) { ok(null); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => { try { ok(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { ok(null); } });
+    req.on('error', () => ok(null));
+  });
+}
+function readBuf(req, max) {
+  return new Promise((ok) => {
+    let n = 0, over = false; const chunks = [];
+    req.on('data', (c) => {
+      n += c.length;
+      if (n > max * 4) return req.destroy();       // quem manda muito além do limite perde a conexão
+      if (n > max) { over = true; chunks.length = 0; } else if (!over) chunks.push(c); // passou do limite: descarta e deixa terminar para poder responder 413
+    });
+    req.on('end', () => ok(over ? null : Buffer.concat(chunks)));
+    req.on('error', () => ok(null));
+  });
+}
+const gifAt = new Map(); // uid -> hora do último envio (freio)
+// Avisa quem está nas salas que a foto GIF de uma conta mudou.
+function pushGif(uid, ver) {
+  for (const room of rooms.values()) for (const m of room.members.values()) if (m.uid === uid) { m.gif = ver; broadcast(room, m, { t: 'avatar', id: m.id, gif: ver }); }
+}
+function clientIp(req) { return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '?'; }
+function bearer(req) { const h = String(req.headers.authorization || ''); return h.startsWith('Bearer ') ? h.slice(7).trim() : ''; }
+const REGISTRO_ABERTO = process.env.REGISTRO !== 'fechado';
+
+async function apiConta(req, res, url) {
+  if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
+  if (!accounts) return json(res, 503, { err: 'contas-desligadas' });
+  const act = url.pathname.slice('/api/conta/'.length);
+  const ip = clientIp(req);
+  try {
+    if (act === 'eu' && req.method === 'GET') {
+      const me = accounts.byToken(bearer(req));
+      return me ? json(res, 200, { me }) : json(res, 401, { err: 'sessao-invalida' });
+    }
+    if (req.method !== 'POST') return json(res, 405, { err: 'metodo' });
+    if (act === 'avatar') { // corpo = o GIF puro
+      const me = accounts.byToken(bearer(req));
+      if (!me) return json(res, 401, { err: 'sessao-invalida' });
+      const last = gifAt.get(me.id) || 0;
+      if (Date.now() - last < 3000) return json(res, 429, { err: 'muitas-tentativas' });
+      gifAt.set(me.id, Date.now());
+      const buf = await readBuf(req, GIF_MAX_BYTES + 1024);
+      if (!buf) return json(res, 413, { err: 'gif-grande' });
+      const c = checkGif(buf);
+      if (c.err) return json(res, c.err === 'gif-grande' ? 413 : 400, { err: c.err });
+      const ver = accounts.setGif(me.id, buf);
+      pushGif(me.id, ver);
+      return json(res, 200, { gif: ver });
+    }
+    if (act === 'avatar-remover') {
+      const me = accounts.byToken(bearer(req));
+      if (!me) return json(res, 401, { err: 'sessao-invalida' });
+      accounts.setGif(me.id, null); pushGif(me.id, 0);
+      return json(res, 200, { gif: 0 });
+    }
+    const body = await readJSON(req);
+    if (!body || typeof body !== 'object') return json(res, 400, { err: 'pedido-invalido' });
+    let r;
+    if (act === 'registrar') r = REGISTRO_ABERTO ? await accounts.register(body, ip) : { err: 'registro-fechado' };
+    else if (act === 'entrar') r = await accounts.login(body, ip);
+    else if (act === 'ativar') r = await accounts.activate(body, ip);
+    else if (act === 'sair') { accounts.logout(bearer(req)); return json(res, 200, { ok: true }); }
+    else {
+      const me = accounts.byToken(bearer(req));
+      if (!me) return json(res, 401, { err: 'sessao-invalida' });
+      if (act === 'nome') r = accounts.rename(me.id, body.name);
+      else if (act === 'senha') r = await accounts.changePass(me.id, body);
+      else return json(res, 404, { err: 'nao-existe' });
+    }
+    return json(res, r.err ? ((r.err === 'login-invalido' || r.err === 'codigo-invalido') ? 401 : r.err === 'muitas-tentativas' ? 429 : 400) : 200, r);
+  } catch (e) { console.error('conta:', e && e.message); return json(res, 500, { err: 'erro' }); }
+}
+
 const server = http.createServer((req, res) => {
   let url;
   try { url = new URL(req.url, 'http://x'); } catch { res.writeHead(400); return res.end(); }
+  if (url.pathname.startsWith('/api/conta/')) return void apiConta(req, res, url);
+  if (url.pathname.startsWith('/api/avatar/') && accounts) {
+    const g = accounts.getGif(parseInt(url.pathname.slice(12), 10) || 0);
+    if (!g) { res.writeHead(404, CORS); return res.end(); }
+    res.writeHead(200, { 'content-type': 'image/gif', 'content-length': g.buf.length, 'x-content-type-options': 'nosniff', 'cache-control': 'public, max-age=31536000, immutable', ...CORS });
+    return res.end(g.buf);
+  }
   if (url.pathname === '/health') {
     res.writeHead(200, { 'content-type': 'text/plain' });
     return res.end('ok');
@@ -188,7 +280,7 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/version.json') {
     // CORS aberto de propósito: o app instalado (outra origem) confere que este é um servidor da Resenha.
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'access-control-allow-origin': '*' });
-    return res.end(JSON.stringify({ app: 'resenha', build: BUILD }));
+    return res.end(JSON.stringify({ app: 'resenha', build: BUILD, contas: !!accounts }));
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
 
@@ -251,6 +343,13 @@ function broadcast(room, except, msg) {
   }
 }
 
+// Ganhou/perdeu insígnia, trocou de nome ou foi banido: atualiza quem está nas salas agora.
+const adminHooks = {
+  badges(uid) { for (const room of rooms.values()) for (const m of room.members.values()) if (m.uid === uid) { m.badges = accounts.badgesOf(uid); broadcast(room, null, { t: 'badges', id: m.id, badges: m.badges }); } },
+  rename(uid) { const me = accounts.pubById(uid); if (!me) return; for (const room of rooms.values()) for (const m of room.members.values()) if (m.uid === uid) { m.name = me.name; broadcast(room, null, { t: 'rename', id: m.id, name: me.name }); } },
+  kick(uid) { for (const room of rooms.values()) for (const m of [...room.members.values()]) if (m.uid === uid && m.conn && !m.gone) m.conn.fail('sessao-invalida'); },
+};
+
 function dropMember(mem) {
   clearTimeout(mem.timer);
   const room = mem.room;
@@ -259,6 +358,12 @@ function dropMember(mem) {
   broadcast(room, mem, { t: 'peer-leave', id: mem.id });
   if (room.members.size === 0) rooms.delete(room.code);
 }
+
+// Foto de perfil: o app já manda reduzida (160×160, JPEG). Aqui só se aceita imagem em data URL, de tamanho pequeno,
+// para que nunca circule outra coisa (endereços, scripts, SVG) dentro desse campo. O servidor não guarda nada em disco.
+const AVATAR_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+const MAX_AVATAR = 24000;
+function cleanAvatar(a) { return typeof a === 'string' && a.length <= MAX_AVATAR && AVATAR_RE.test(a) ? a : ''; }
 
 function cleanState(s) {
   s = s && typeof s === 'object' ? s : {};
@@ -384,6 +489,17 @@ class Conn {
         broadcast(room, mem, { t: 'state', id: mem.id, state: mem.state });
         break;
       }
+      case 'avatar': {
+        const now = Date.now();
+        if (now - mem.avatarAt < 700) break; // no máximo uma troca de foto a cada 0,7 s por pessoa
+        const clear = m.data === '' || m.data === null; // "remover foto"
+        const next = clear ? '' : cleanAvatar(m.data);
+        if (!clear && !next) break;                      // imagem inválida: ignora e mantém a atual
+        mem.avatarAt = now;
+        mem.avatar = next;
+        broadcast(room, mem, { t: 'avatar', id: mem.id, avatar: next });
+        break;
+      }
       case 'chat': {
         const text = String(m.text || '').trim().slice(0, 500);
         if (text) broadcast(room, null, { t: 'chat', id: mem.id, name: mem.name, text, ts: Date.now() });
@@ -400,8 +516,15 @@ class Conn {
   join(m) {
     if (this.member) return;
     const code = String(m.room || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40);
-    const name = String(m.name || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 24) || 'Amigo';
+    let name = String(m.name || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 24) || 'Amigo';
     if (code.length < 3) return this.fail('codigo-invalido');
+    // Conta: o nome vem do cadastro. Convidado: não pode usar o nome de quem tem conta.
+    let acct = null;
+    if (m.token) {
+      acct = accounts && accounts.byToken(m.token);
+      if (!acct) return this.fail('sessao-invalida');
+      name = acct.name;
+    } else if (accounts && accounts.isTaken(name)) return this.fail('nome-reservado');
 
     let room = rooms.get(code);
     if (!room) {
@@ -412,7 +535,7 @@ class Conn {
 
     let mem = null;
     const wanted = typeof m.id === 'string' ? room.members.get(m.id) : null;
-    if (wanted && wanted.gone) { // voltou rápido: mantém o mesmo lugar na sala
+    if (wanted && wanted.gone && wanted.uid === (acct ? acct.id : 0)) { // voltou rápido: mantém o mesmo lugar na sala
       clearTimeout(wanted.timer);
       wanted.gone = false;
       wanted.conn = this;
@@ -424,15 +547,20 @@ class Conn {
         return this.fail('sala-cheia');
       }
       const id = crypto.randomBytes(4).toString('hex');
-      mem = { id, name, room, conn: this, state: cleanState(), gone: false, timer: null };
+      mem = { id, name, uid: acct ? acct.id : 0, acct: !!acct, gif: acct ? acct.gif : 0, badges: acct ? acct.badges : [], room, conn: this, state: cleanState(), avatar: cleanAvatar(m.avatar), avatarAt: 0, gone: false, timer: null };
       room.members.set(id, mem);
-      broadcast(room, mem, { t: 'peer-join', id, name, state: mem.state });
+      broadcast(room, mem, { t: 'peer-join', id, name, acct: mem.acct, uid: mem.uid, gif: mem.gif, badges: mem.badges, state: mem.state, avatar: mem.avatar });
+    } else if (acct && mem.gif !== acct.gif) { // voltou rápido e a foto GIF mudou enquanto estava fora
+      mem.gif = acct.gif; broadcast(room, mem, { t: 'avatar', id: mem.id, gif: mem.gif });
+    } else if (m.avatar !== undefined) { // voltou rápido com outra foto: os outros precisam saber
+      const next = cleanAvatar(m.avatar);
+      if (next !== mem.avatar) { mem.avatar = next; broadcast(room, mem, { t: 'avatar', id: mem.id, avatar: next }); }
     }
     this.member = mem;
     const peers = [...room.members.values()]
       .filter((p) => p !== mem && !p.gone)
-      .map((p) => ({ id: p.id, name: p.name, state: p.state }));
-    this.send({ t: 'welcome', id: mem.id, peers, ice: currentIce(), max: MAX_ROOM, limits: { screens: MAX_SCREENS }, build: BUILD });
+      .map((p) => ({ id: p.id, name: p.name, acct: !!p.acct, uid: p.uid, gif: p.gif || 0, badges: p.badges || [], state: p.state, avatar: p.avatar || '' }));
+    this.send({ t: 'welcome', id: mem.id, acct: mem.acct, name: mem.name, badges: mem.badges || [], peers, ice: currentIce(), max: MAX_ROOM, limits: { screens: MAX_SCREENS }, build: BUILD });
   }
 
   onClose() {
@@ -476,6 +604,13 @@ setInterval(() => {
 // HOST=127.0.0.1 faz o servidor aceitar só conexões deste computador (use quando um túnel ou proxy
 // HTTPS fica na frente dele). O padrão aceita a rede toda.
 const HOST = process.env.HOST || '0.0.0.0';
+const ADMIN_PW = process.env.ADMIN_PASSWORD || '', BOT_KEY = process.env.BOT_KEY || '';
+if (ADMIN_PW && ADMIN_PW.length < 10) console.error('Painel admin NÃO ligado: ADMIN_PASSWORD precisa ter pelo menos 10 caracteres.');
+if (BOT_KEY && BOT_KEY.length < 24) console.error('Ponkan NÃO ligado: BOT_KEY precisa ter pelo menos 24 caracteres.');
+const adminOk = ADMIN_PW.length >= 10, botOk = BOT_KEY.length >= 24;
+if (accounts && (adminOk || botOk)) {
+  require('./admin').start({ accounts, password: adminOk ? ADMIN_PW : '', botKey: botOk ? BOT_KEY : '', port: Number(process.env.ADMIN_PORT) || 8788, host: process.env.ADMIN_HOST || '127.0.0.1', hooks: adminHooks });
+}
 server.listen(PORT, HOST, () => {
   console.log(`Resenha no ar na porta ${PORT}${HOST === '0.0.0.0' ? '' : ` (somente ${HOST})`}`);
   console.log(`  neste computador: http://localhost:${PORT}`);

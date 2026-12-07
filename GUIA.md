@@ -8,6 +8,7 @@ Siga na ordem. Blocos de código são para **copiar e colar**; troque o que esti
 | 2 | TURN (para quem tem internet "fechada") | ~15 min |
 | 3 | GitHub e instalador do Windows | ~40 min (quase tudo espera) |
 | 4 | Usar com os amigos e atualizar | 2 min |
+| 5 | Mudar o servidor para outra máquina | ~25 min |
 
 **Você precisa de:** PC com Windows, o servidor Ubuntu (acesso por SSH, Tailscale já instalado) e um e-mail para o GitHub.
 
@@ -173,8 +174,27 @@ Se aparecer ❌: abra o passo marcado, copie as **últimas 30 linhas** e me mand
 
 1. Abra a **Resenha**, digite o nome e **Criar sala nova** (permita câmera e microfone). Clique **Copiar convite** (copia o código da sala).
 2. Mande aos amigos o **código** e o **endereço** do Passo 1.2. Eles podem **abrir o endereço no Chrome ou Edge** (sem instalar) ou instalar o `-setup.exe`, que já vem com o servidor configurado.
-3. Para transmitir a tela, clique no botão do monitor, escolha **Uma janela** (ou aba, ou tela inteira) e a qualidade, e clique **Transmitir**. Só o som da janela escolhida é compartilhado (tela inteira vai sem som). Use **fones** para ninguém ouvir eco. Se a janela sair sem som, o app avisa; isso depende de um recurso novo do Chrome/Edge (WebView2 atualizado).
+3. Para transmitir a tela, clique no botão do monitor, escolha **Uma janela** (ou aba, ou tela inteira) e a qualidade, e clique **Transmitir**. Com uma janela ou aba, vai só o som dela; com a **tela inteira**, vai **todo** o som do computador (jogo, música, **Discord**, avisos), só sem as vozes da Resenha. Para a tela inteira **sem o Discord**, escolha **A tela inteira + som só de um jogo**: primeiro a tela, depois aparece “Agora, o som do jogo” e você escolhe a janela do jogo (só o som dela vai). No seletor do sistema, deixe marcada a opção de compartilhar o **áudio do sistema**. Use **fones** para ninguém ouvir eco. Se sair sem som, o app avisa; isso depende de um recurso novo do Chrome/Edge (WebView2 atualizado).
    Os amigos veem um bloco “Fulano está transmitindo a tela” e clicam em **Assistir** para receber (e **Sair da transmissão** para parar). Quem não clica não gasta internet. Em Ajustes dá para ligar “Assistir automaticamente”.
+   Botões extras na barra: o **olho** esconde quem está só no microfone (o som continua); a **seta circular** vira a câmera (frontal/traseira no celular) e só aparece com a câmera ligada. Os sons de entrada, saída e mensagem se desligam em Ajustes (“Efeitos sonoros”). A sala aceita até **13 pessoas**.
+
+   **Volume de cada um:** o botão de **alto-falante** na barra abre a lista da sala. Cada pessoa tem um controle para a **voz** e, se estiver transmitindo, outro para o **som da transmissão** (vai de 0 a 200%; dois cliques no controle voltam para 100%). Também dá para clicar no alto-falante que aparece em cima do vídeo da pessoa. Só muda o que **você** ouve e fica salvo neste computador.
+
+   **Foto de perfil:** em **Ajustes → Foto de perfil → Escolher do computador** (ou clique no círculo ao lado do seu nome na tela de entrada) e escolha uma imagem. Ela é recortada no centro e todo mundo na sala passa a ver. **Remover** volta para a letra.
+
+   **Tela cheia:** passe o mouse no vídeo da transmissão e clique no ícone de cantos (ou dê **dois cliques** no vídeo, ou aperte **F**). A transmissão fica grande e as câmeras ligadas aparecem numa faixa ao lado; para ver só o vídeo, mexa o mouse e clique no botão de câmera da barra. Sem transmissão, o **F** e o botão de cantos da barra põem o app inteiro em tela cheia. Os botões somem sozinhos e voltam ao mexer o mouse. **Esc** sai.
+   **Contas:** na tela inicial, **Entrar rápido** é só o nome (quem entra assim aparece com a marca **CONVIDADO**). **Minha conta** abre a janela para **criar conta** (usuário, senha de 8+ caracteres e, se quiser, o nome na sala) ou **entrar**. Quem tem conta entra sempre com o mesmo nome, e **ninguém consegue usar esse nome** como convidado. A conta fica guardada no aparelho (90 dias); **Sair da conta** fica na tela de entrada.
+   **Foto GIF (só com conta):** em **Ajustes → Foto de perfil → Escolher do computador**, escolha um **GIF** (até **500 KB** e **512 pixels** de lado; se for maior, o app avisa). Na sala, ele fica **parado** (primeiro quadro) quando você está calado e **se mexe enquanto você fala**, para todo mundo que vê a sua bolinha (ou seja, quando sua câmera está desligada). Sem conta, o GIF vira só uma foto parada. **Remover foto** apaga o GIF do servidor também.
+   - O servidor guarda as contas no arquivo `/var/lib/resenha/resenha.db`. **Backup:** copie esse arquivo de vez em quando (`sudo cp /var/lib/resenha/resenha.db ~/resenha-backup.db`). Ao mudar o servidor de máquina (Parte 5), leve esse arquivo junto para o mesmo lugar.
+   - A senha nunca é guardada: só uma "impressão" dela que não dá para desfazer. Quem esquecer a senha, por enquanto, precisa que você apague a conta (a recuperação pelo Discord vem junto com o Ponkan).
+   - Para impedir que qualquer um crie conta, ponha `REGISTRO=fechado` no `/etc/resenha.env` (e reinicie). Para desligar as contas de vez: `CONTAS=off`.
+   **Insígnias (painel de administração):** só você dá insígnias. Elas aparecem como um **emoji ao lado do nome** (e mostram o nome da insígnia ao passar o mouse). Para usar o painel:
+   1. No servidor: `sudo nano /etc/resenha.env`, acrescente `ADMIN_PASSWORD=uma-senha-longa-so-sua` (10+ caracteres; **não** é a senha de nenhuma conta) e salve. Depois `sudo systemctl restart resenha`. Sem essa linha o painel nem liga.
+   2. O painel só atende o próprio servidor (porta 8788) e **não passa pelo Funnel**, então a internet não o vê. Para abrir do **seu** computador, escolha um jeito:
+      - **Tailscale (só você, dentro da sua rede privada):** no servidor, `sudo tailscale serve --bg --https=8443 http://127.0.0.1:8788`; no seu PC (com o Tailscale ligado), abra `https://NOME.REDE.ts.net:8443` (o mesmo nome do seu endereço, com `:8443`). *Serve* é diferente de *funnel*: só dispositivos da sua conta Tailscale entram.
+      - **SSH (se o Tailscale não colaborar):** no PowerShell do Windows, `ssh -L 8788:127.0.0.1:8788 SEU_USUARIO@NOME.REDE.ts.net` (deixe a janela aberta) e abra `http://localhost:8788`.
+   3. Entre com a senha do painel. Crie insígnias (emoji + nome) e, em **Pessoas**, escolha **+ dar…** em quem quiser. Dá também para tirar, **renomear**, **trocar senha**, **banir** (derruba da sala na hora) e **apagar** contas.
+   **Ponkan cria as contas (opcional):** com o Ponkan ligado ao Resenha, quem tem Discord usa `/conta criar usuario:nome` e recebe (só ele vê) um **código**; no app: **Minha conta → Tenho um código** → usuário + código + a senha que escolher. Esqueceu a senha? `/conta codigo`. Para ligar, siga `deploy/ponkan/LEIAME.md` (uma chave `BOT_KEY` no servidor, um arquivo e duas linhas no `bot.py`).
 4. Para ver o que realmente está saindo: **Ajustes → Mostrar estatísticas** (fps, perda, `limite`: processador ou internet) ou **Copiar diagnóstico**.
 
 ### Atualizar sem mandar instalador de novo
@@ -188,6 +208,66 @@ Em **Ajustes** aparece "Versão da interface: xxxxxxxx" (o mesmo código sai no 
 
 ---
 
+## Parte 5: mudar o servidor para outra máquina
+
+**A boa notícia:** o servidor não guarda nada além do arquivo `/etc/resenha.env` (as chaves do TURN). Salas e fotos vivem só na memória. Se a máquina nova ficar com **o mesmo endereço** `NOME.REDE.ts.net`, ninguém precisa mexer em nada: o app instalado continua apontando para ele. Por isso o roteiro é: montar e testar a máquina nova com um nome provisório, depois trocar os nomes.
+
+`NOME` é a parte antes do primeiro ponto do seu endereço (em `https://resenha.tail1234.ts.net`, é `resenha`). Para ver o endereço atual, na máquina **velha**: `tailscale funnel status`.
+
+### 5.1 Montar a máquina nova (a velha segue funcionando, ninguém percebe)
+1. Máquina nova com Ubuntu Server e SSH funcionando (como na Parte 1).
+2. Nela, instale o Tailscale e entre **na mesma conta** (troque `NOME-novo` por um nome diferente do atual, por exemplo `resenha-teste`). Ele mostra um link: abra no navegador do Windows e confirme.
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up --hostname=NOME-novo
+```
+
+3. Instale a Resenha igual ao **1.1** (mande o zip, `unzip`, `cd resenha`, `sudo bash deploy/instalar-ubuntu.sh`), mas usando o endereço da máquina **nova** no `scp` e no `ssh`.
+4. Copie a configuração. Na máquina **velha**: `sudo cat /etc/resenha.env`, selecione todo o texto e copie (tem a chave do TURN: **não mande para ninguém**). Na **nova**:
+
+```bash
+sudo tee /etc/resenha.env > /dev/null
+```
+
+   Cole o texto, aperte **Enter** e depois **Ctrl+D**. Em seguida:
+
+```bash
+sudo chmod 600 /etc/resenha.env && sudo systemctl restart resenha
+sudo journalctl -u resenha -n 15 --no-pager
+```
+
+   Se você usa TURN, o registro mostra a linha do TURN. Se o seu `resenha.env` só tem linhas com `#`, pule este passo.
+5. Ligue o Funnel de teste: `sudo tailscale funnel --bg 8787`. Abra o endereço provisório (`https://NOME-novo.REDE.ts.net`) e faça o teste do **1.3** (tem que aparecer **● Conectado**; se puder, entre de outra aba ou com um amigo e veja se um escuta o outro).
+
+### 5.2 A troca (uns 3 minutos; faça sem ninguém em chamada)
+1. Na máquina **velha**: `sudo tailscale funnel reset` e depois `sudo systemctl disable --now resenha`.
+2. No painel **https://login.tailscale.com/admin/machines**, ache a máquina **velha** (confira o nome e o IP!), clique nos três pontinhos → **Delete**. Isso libera o nome.
+3. Na máquina **nova**:
+
+```bash
+sudo tailscale funnel reset
+sudo tailscale set --hostname=NOME
+sudo tailscale funnel --bg 8787
+tailscale funnel status
+```
+
+   Tem que aparecer o endereço **antigo**, `https://NOME.REDE.ts.net`. Se aparecer `NOME-1`, o nome ainda estava ocupado: confira que a velha foi apagada no painel (ou, no painel, ⋯ da máquina nova → **Edit machine name** → `NOME`) e repita os três comandos acima.
+4. Abra o endereço antigo no navegador. Na primeira vez pode levar até 1 minuto (o certificado é emitido de novo). Depois, abra o app instalado: tem que conectar sozinho.
+
+### 5.3 Depois
+- **Contas:** copie o banco da máquina velha (`/var/lib/resenha/resenha.db`) para o mesmo caminho na nova **antes** de ligar o serviço (`sudo systemctl stop resenha` na velha, depois `scp`/pen drive), senão as contas começam do zero.
+- Se o TURN era a **Cloudflare**, nada a fazer (a chave veio no `resenha.env`). Se era o **coturn em casa (opção D)**, o IP público mudou: rode `sudo bash deploy/instalar-turn.sh` na máquina nova, abra as portas no roteador, atualize `TURN_URL` e `TURN_SECRET` no `/etc/resenha.env` e reinicie (veja a Parte 2).
+- Confira em **Ajustes → Copiar diagnóstico**: `servidor TURN: sim` (se você usa TURN).
+- Deixe a máquina velha de lado alguns dias antes de formatar.
+
+### Se não der para manter o endereço
+Se a máquina nova ficar em **outro endereço** (outra conta do Tailscale, um VPS com domínio...), o app instalado ainda aponta para o antigo. Dois caminhos:
+- **Sem instalador novo:** desligue o servidor antigo. Cada amigo abre o app e espera uns segundos (aparece a tela de entrada local). Nela, abre **Servidor** (embaixo do código da sala), digita o endereço novo e clica em **Entrar na sala**; o app lembra dali em diante. Enquanto o servidor antigo ainda responde, o app continua indo para ele.
+- **Com instalador novo:** troque o `server` em `app/config.js` pelo endereço novo e repita o 3.4 (todos instalam por cima).
+
+---
+
 ## Se algo der errado
 
 | Problema | O que fazer |
@@ -197,8 +277,10 @@ Em **Ajustes** aparece "Versão da interface: xxxxxxxx" (o mesmo código sai no 
 | Servidor reiniciou e nada funciona | Espere 1 minuto; senão `sudo systemctl restart resenha`. |
 | Dois amigos entram mas **não se veem nem se escutam** ("conectando…" e depois "sem conexão") | Rede bloqueando a ligação direta: faça a **Parte 2**. Confirme em **Ajustes → Copiar diagnóstico**: `servidor TURN: NÃO` + ligação não `connected`. |
 | Fiz o TURN e não liga | `sudo journalctl -u resenha -n 20 --no-pager`: "respondeu 401/403" = token ou ID errado; "404" = ID errado; sem linha de TURN = falta o `/etc/resenha.env` ou reiniciar o serviço. |
+| Em tela cheia, ainda aparece a barra de título do app | Normal no instalador antigo: a transmissão só preenche a janela. Para a janela inteira ir para tela cheia, gere o instalador novo (Actions → Run workflow) e instale por cima. Enquanto isso, maximize a janela com dois cliques na barra de título. |
+| Ao transmitir um jogo o mouse some do meu monitor, ou o FPS cai | Em **Transmitir**, ponha **Mouse na transmissão → Ocultar** e teste de novo. Se não mudar nada, alterne entre **Uma janela** e **A tela inteira** e me mande o **Copiar diagnóstico** (de dentro do jogo). |
 | Depois de travar, nenhuma outra tela dá certo | O Windows deixou um pedido de captura pendurado e o navegador só aceita um por vez. Aperte **F5** (ou feche e abra o app) e entre na sala de novo. |
-| Janela do Chrome/Edge trava ao transmitir | Na janela “Transmitir a tela”, escolha **Uma janela (sem som)**. Para ter o som, use a aba (no navegador) ou a tela inteira. |
+| Janela do Chrome/Edge trava ao transmitir | Na janela “Transmitir a tela”, escolha **Uma aba do navegador** (com o som dela) ou **A tela inteira**. |
 | Escolho a janela e a transmissão não começa | Agora o app mostra o motivo. Se for bloqueio do Windows: Configurações > Privacidade e segurança > Captura de tela. Tente outra janela ou a tela inteira, e feche programas que gravam a tela. |
 | Tela do amigo não aparece, só um bloco “está transmitindo a tela” | É o normal: clique em **Assistir**. |
 | "Já há 2 pessoas transmitindo a tela" | É o limite de gastos. Espere uma parar, ou ajuste `MAX_SCREENS` (ver 2.1). |

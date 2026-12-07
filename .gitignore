@@ -2,7 +2,11 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/
 *.log
-.agents/
-.vscode/
+server/data/
+*.db
+*.db-*
+.agents
+.vscode
 skills-lock.json
-GUIA.md
+ponkan_test.py
+deploy/ponkan

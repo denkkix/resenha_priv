@@ -22,19 +22,49 @@
   <symbol id="i-leave" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></symbol>
   <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></symbol>
+  <symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></symbol>
+  <symbol id="i-compress" viewBox="0 0 24 24"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></symbol>
   <symbol id="i-flip" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
 </svg>
 
+<!-- Tela inicial: duas escolhas separadas por uma diagonal; a que recebe o mouse (ou o foco) ganha espaço -->
+<div id="landing" class="landing" role="group" aria-label="Como você quer entrar">
+  <p class="land-brand" aria-hidden="true">resenha</p>
+  <i class="land-edge" aria-hidden="true"></i>
+  <button type="button" id="landGuest" class="half half-a">
+    <span class="half-in">
+      <span class="half-kicker">Sem cadastro</span>
+      <span class="half-title">Entrar rápido</span>
+      <span class="half-text">Só o seu nome e você já está na sala.</span>
+      <span class="half-go">Entrar →</span>
+    </span>
+  </button>
+  <button type="button" id="landAccount" class="half half-b">
+    <span class="half-in">
+      <span class="half-kicker" id="landAcctKicker">Com cadastro</span>
+      <span class="half-title">Minha conta</span>
+      <span class="half-text" id="landAcctText">Seu nome só seu, ninguém se passa por você. Foto animada e insígnias vêm a seguir.</span>
+      <span class="half-go" id="landAcctGo">Entrar ou criar conta →</span>
+    </span>
+  </button>
+</div>
+
 <!-- Entrada -->
 <main id="lobby" class="lobby">
   <section class="lobby-card">
+    <button type="button" id="lobbyBack" class="back">← Início</button>
     <h1 class="wordmark">resenha</h1>
     <p class="tagline">Vídeo, voz e tela com seus amigos, num app leve.</p>
 
     <form id="joinForm" autocomplete="off">
+      <p id="acctChip" class="acct-chip" hidden><span>Conta: <b id="acctChipName"></b></span><button type="button" id="acctOut" class="linkbtn">Sair da conta</button></p>
       <label for="name">Seu nome</label>
-      <input id="name" maxlength="24" placeholder="Como os amigos vão te ver" required>
+      <div class="name-row">
+        <button type="button" id="lobbyAvatar" class="avatar-prev" title="Escolher foto de perfil" aria-label="Escolher foto de perfil"></button>
+        <input id="name" maxlength="24" placeholder="Como os amigos vão te ver" required>
+      </div>
 
       <label for="code">Código da sala</label>
       <input id="code" maxlength="40" placeholder="ex.: lua-vento-4821" spellcheck="false" autocapitalize="off">
@@ -97,6 +127,9 @@
     <button id="bScr" class="ctl" aria-pressed="false" title="Compartilhar tela" aria-label="Compartilhar tela"><svg class="ic"><use href="#i-screen"/></svg></button>
     <button id="bIdle" class="ctl" aria-pressed="false" title="Ocultar quem está só no microfone" aria-label="Ocultar quem está só no microfone"><svg class="ic"><use href="#i-eye"/></svg></button>
     <button id="bChat" class="ctl" aria-pressed="false" title="Abrir chat" aria-label="Chat"><svg class="ic"><use href="#i-chat"/></svg></button>
+    <button id="bVol" class="ctl" title="Volume de cada um" aria-label="Volume de cada um"><svg class="ic"><use href="#i-vol"/></svg></button>
+    <button id="bFs" class="ctl" aria-pressed="false" title="Tela cheia do app (tecla F)" aria-label="Tela cheia do app"><svg class="ic"><use href="#i-expand"/></svg></button>
+    <button id="bFsCams" class="ctl" aria-pressed="false" title="Só a transmissão (esconder as câmeras)" aria-label="Câmeras na tela cheia" hidden><svg class="ic"><use href="#i-cam"/></svg></button>
     <button id="bSet" class="ctl" title="Ajustes" aria-label="Ajustes"><svg class="ic"><use href="#i-sliders"/></svg></button>
     <button id="bLeave" class="ctl leave" title="Sair da sala" aria-label="Sair da sala"><svg class="ic"><use href="#i-leave"/></svg></button>
   </nav>
@@ -106,6 +139,16 @@
 <dialog id="settings">
   <form method="dialog" class="settings">
     <h2>Ajustes</h2>
+
+    <p class="label">Foto de perfil</p>
+    <div class="avatar-row">
+      <div id="avatarPrev" class="avatar-prev big" aria-hidden="true"></div>
+      <div class="avatar-actions">
+        <button type="button" class="btn" id="btnAvatarPick">Escolher do computador…</button>
+        <button type="button" class="btn" id="btnAvatarClear">Remover foto</button>
+      </div>
+    </div>
+    <p class="hint">A foto é reduzida e enviada aos amigos da sala. O servidor não a guarda.</p>
 
     <label for="selMic">Microfone</label>
     <select id="selMic"></select>
@@ -147,10 +190,54 @@
     <label class="check"><input type="checkbox" id="chkStats"> Mostrar estatísticas da conexão <small>Mostra em cada vídeo a resolução, os quadros por segundo, a perda de pacotes e se a ligação é direta ou por relay. Serve para descobrir de onde vem um travamento.</small></label>
     <div class="row"><button type="button" class="btn" id="btnDiag">Copiar diagnóstico</button></div>
 
-    <p class="hint">Som da tela: só o da janela que você escolher é compartilhado, nunca o do computador inteiro (se escolher a tela toda, vai sem som). Use fones para ninguém ouvir eco.</p>
+    <p class="hint">Som da tela: com uma janela ou aba, só o som dela; com a tela inteira, todo o som do computador (inclusive Discord e música), menos as vozes da Resenha; “tela inteira + som só de um jogo” deixa o Discord de fora. Use fones para ninguém ouvir eco.</p>
     <p class="hint" id="verInfo"></p>
 
     <div class="row end"><button class="btn primary" value="close">Pronto</button></div>
+  </form>
+</dialog>
+
+<!-- Tela inteira + som só de um jogo: segundo passo -->
+<!-- Conta: entrar ou criar -->
+<dialog id="acctDlg">
+  <form id="acctForm" class="settings" autocomplete="off">
+    <h2 id="acctTitle">Entrar na conta</h2>
+    <div class="seg" role="tablist" aria-label="Entrar ou criar conta">
+      <button type="button" role="tab" id="tabLogin" class="seg-b on" aria-selected="true">Já tenho conta</button>
+      <button type="button" role="tab" id="tabNew" class="seg-b" aria-selected="false">Criar conta</button>
+      <button type="button" role="tab" id="tabCode" class="seg-b" aria-selected="false">Tenho um código</button>
+    </div>
+    <label class="label" for="acUser">Usuário</label>
+    <input id="acUser" maxlength="20" placeholder="ex.: lyah" spellcheck="false" autocapitalize="off" autocomplete="username">
+    <p class="hint" id="acUserHint" hidden>Entre 3 e 20 letras minúsculas, números, ponto, traço ou _ . É o seu login.</p>
+    <div id="acNameBox" hidden>
+      <label class="label" for="acName">Nome na sala <span class="muted">(opcional)</span></label>
+      <input id="acName" maxlength="24" placeholder="Como os amigos vão te ver" autocomplete="nickname">
+    </div>
+    <div id="acCodeBox" hidden>
+      <label class="label" for="acCode">Código do Ponkan</label>
+      <input id="acCode" maxlength="12" placeholder="XXXX-XXXX" spellcheck="false" autocapitalize="characters" autocomplete="one-time-code">
+      <p class="hint">No Discord, use <b>/conta criar</b> (primeira vez) ou <b>/conta codigo</b> (esqueci a senha). O código vale uma vez e por 1 hora.</p>
+    </div>
+    <label class="label" for="acPass" id="acPassLbl">Senha</label>
+    <input id="acPass" type="password" maxlength="200" autocomplete="current-password">
+    <p class="hint" id="acPassHint" hidden>Pelo menos 8 caracteres. Não use a senha de outro lugar.</p>
+    <p id="acErr" class="err" role="alert"></p>
+    <div class="row end">
+      <button type="button" class="btn" id="acCancel">Cancelar</button>
+      <button type="submit" class="btn primary" id="acGo">Entrar</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="gameDlg">
+  <form method="dialog" class="settings">
+    <h2>Agora, o som do jogo</h2>
+    <p class="hint">A tela inteira já está no ar. Para levar só o som de um programa (e deixar o Discord de fora), escolha a janela dele no próximo seletor. A imagem dessa janela não é usada: só o som.</p>
+    <div class="row end">
+      <button type="button" class="btn" id="btnGameSkip">Seguir sem som</button>
+      <button type="button" class="btn primary" id="btnGameGo">Escolher a janela do jogo</button>
+    </div>
   </form>
 </dialog>
 
@@ -162,9 +249,9 @@
     <label for="selShareType">O que transmitir</label>
     <select id="selShareType" aria-describedby="shareHint">
       <option value="window">Uma janela (com o som dela)</option>
-      <option value="window-silent">Uma janela (sem som)</option>
       <option value="browser">Uma aba do navegador (com o som dela)</option>
-      <option value="monitor">A tela inteira (sem som)</option>
+      <option value="monitor-game">A tela inteira + som só de um jogo (sem Discord)</option>
+      <option value="monitor">A tela inteira (com todo o som do computador)</option>
     </select>
     <p class="hint" id="shareHint"></p>
 
@@ -176,9 +263,31 @@
     </select>
     <p class="hint">Sempre a 60 quadros por segundo. Seus amigos só recebem o vídeo quando clicam em “Assistir”.</p>
 
+    <label for="selShareCursor">Mouse na transmissão</label>
+    <select id="selShareCursor">
+      <option value="auto">Mostrar (padrão)</option>
+      <option value="never">Ocultar</option>
+    </select>
+    <p class="hint">Se o mouse some do seu monitor ou o FPS cai ao transmitir um jogo, teste “Ocultar”.</p>
+
     <div class="row end">
       <button type="button" class="btn" id="btnShareCancel">Cancelar</button>
       <button type="button" class="btn primary" id="btnShareGo">Transmitir</button>
+    </div>
+  </form>
+</dialog>
+
+<input type="file" id="fileAvatar" accept="image/*" hidden>
+
+<!-- Volume de cada pessoa -->
+<dialog id="volDlg">
+  <form method="dialog" class="settings">
+    <h2>Volume de cada um</h2>
+    <p class="hint">Vale só para você, neste computador, e fica salvo por nome. 100% é o normal; acima disso o som é aumentado. Dois cliques no controle voltam para 100%.</p>
+    <div id="volList"></div>
+    <p class="hint" id="volEmpty" hidden>Ninguém mais está na sala agora.</p>
+    <div class="row end">
+      <button class="btn primary" value="close">Fechar</button>
     </div>
   </form>
 </dialog>

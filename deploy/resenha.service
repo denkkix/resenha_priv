@@ -8,8 +8,13 @@ User=resenha
 Group=resenha
 WorkingDirectory=/opt/resenha
 Environment=PORT=8787
+# Silencia o aviso "SQLite é experimental" do Node nos logs.
+Environment=NODE_NO_WARNINGS=1
 # Só aceita conexões deste próprio computador: quem fica na frente é o Tailscale Funnel.
 Environment=HOST=127.0.0.1
+# Onde ficam as contas (banco SQLite). /var/lib/resenha é criado e liberado para escrita pelo próprio systemd.
+StateDirectory=resenha
+Environment=DATA_DIR=/var/lib/resenha
 # Segredos opcionais (chave do TURN). O "-" faz o serviço subir normalmente se o arquivo não existir.
 EnvironmentFile=-/etc/resenha.env
 ExecStart=/usr/bin/env node /opt/resenha/server/server.js

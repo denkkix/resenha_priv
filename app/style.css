@@ -34,7 +34,7 @@ button, input, select { font: inherit; color: inherit; }
 @media (max-width: 760px) { .ring { display: none; } }
 
 label { display: block; margin: 16px 0 6px; font-weight: 600; font-size: 14px; }
-input[type=text], input:not([type]), select {
+input[type=text], input[type=password], input:not([type]), select {
   width: 100%; padding: 11px 12px; background: var(--superficie); border: 1px solid var(--borda); border-radius: 10px;
 }
 input::placeholder { color: #7b7694; }
@@ -148,3 +148,121 @@ dialog::backdrop { background: rgba(10, 8, 18, .72); }
   .ctl { width: 44px; height: 44px; }
   .ctl.leave { width: 56px; }
 }
+
+/* Tela cheia: "transmissão" (ela fica grande e as câmeras ligadas ficam numa faixa ao lado) ou "app" (tudo como está).
+   Nos dois a página inteira vai para tela cheia e as barras viram sobreposição, que some sozinha. */
+.tile .fs-btn { position: absolute; right: 8px; bottom: 8px; z-index: 2; width: 34px; height: 34px; display: none; place-items: center; border: 0; border-radius: 9px; background: rgba(21, 19, 31, .78); color: var(--texto); cursor: pointer; opacity: 0; transition: opacity .15s; }
+.tile .fs-btn .ic { width: 18px; height: 18px; }
+.tile:not(.novideo):not(.locked) .fs-btn { display: grid; }
+.tile:hover .fs-btn, .tile .fs-btn:focus-visible, .tile.fs-tile .fs-btn { opacity: 1; }
+@media (hover: none) { .tile .fs-btn { opacity: .9; } }
+.tile.solo-hidden { display: none; }
+body.fs-on .tile .fs-btn { display: none !important; } /* em tela cheia, sair fica na barra (que flutua por cima), no F, no Esc e no duplo clique */
+body.fs-idle, body.fs-idle .tile, body.fs-idle .stage { cursor: none; }
+body.fs-idle .tile.fs-tile .fs-btn, body.fs-idle .tile.fs-tile .leave-stream { opacity: 0; pointer-events: none; }
+body.fs-on .room { grid-template-rows: 0 minmax(0, 1fr) 0; }
+body.fs-on .stage, body.fs-on .chat { grid-row: 2; }
+body.fs-on .topbar, body.fs-on .controls { position: fixed; left: 0; right: 0; z-index: 14; background: rgba(21, 19, 31, .9); transition: opacity .2s; }
+body.fs-on .topbar { top: 0; }
+body.fs-on .controls { bottom: 0; }
+body.fs-on.fs-idle .topbar, body.fs-on.fs-idle .controls { opacity: 0; pointer-events: none; }
+
+/* Foto de perfil */
+.avatar.photo { font-size: 0; }
+.label { display: block; margin: 16px 0 6px; font-weight: 600; font-size: 14px; }
+.name-row { display: flex; align-items: center; gap: 10px; }
+.name-row input { flex: 1; min-width: 0; }
+.avatar-prev { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; flex: none; padding: 0; border: 2px solid var(--borda); background: var(--elevado); color: var(--noite); font-weight: 800; font-size: 18px; cursor: pointer; }
+.avatar-prev:hover { border-color: var(--suave); }
+.avatar-prev.big { width: 72px; height: 72px; font-size: 28px; cursor: default; }
+.avatar-prev.big:hover { border-color: var(--borda); }
+.avatar-row { display: flex; align-items: center; gap: 14px; }
+.avatar-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.avatar-actions .btn { padding: 8px 14px; font-size: 14px; }
+.pa { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; flex: none; font-size: 12px; font-weight: 800; color: var(--noite); }
+.pa.photo { font-size: 0; }
+
+/* Volume de cada um */
+.tile .vol-btn { position: absolute; right: 8px; bottom: 8px; z-index: 2; width: 34px; height: 34px; display: none; place-items: center; border: 0; border-radius: 9px; background: rgba(21, 19, 31, .78); color: var(--texto); cursor: pointer; opacity: 0; transition: opacity .15s; }
+.tile .vol-btn .ic { width: 18px; height: 18px; }
+.tile.remote .vol-btn { display: grid; }
+.tile.remote.locked .vol-btn { display: none; }
+.tile.remote:not(.novideo):not(.locked) .vol-btn { right: 48px; }
+.tile:hover .vol-btn, .tile .vol-btn:focus-visible { opacity: 1; }
+@media (hover: none) { .tile .vol-btn { opacity: .9; } }
+body.fs-on .tile .vol-btn { display: none !important; }
+.vol-person { padding: 12px 0; border-bottom: 1px solid var(--borda); }
+.vol-person:last-child { border-bottom: 0; }
+.vol-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.vol-line { display: grid; grid-template-columns: 86px 1fr 46px auto; align-items: center; gap: 8px; font-size: 14px; min-height: 32px; }
+.vol-line input[type=range] { width: 100%; }
+.vol-line output { text-align: right; color: var(--suave); font-variant-numeric: tabular-nums; }
+.vol-mute { margin: 0; display: flex; align-items: center; gap: 4px; font-weight: 500; font-size: 13px; }
+@media (max-width: 420px) { .vol-line { grid-template-columns: 74px 1fr 42px; } .vol-mute { grid-column: 1 / -1; } }
+
+/* ---------- Tela inicial: escolha dividida na diagonal ---------- */
+@property --cut { syntax: '<percentage>'; inherits: true; initial-value: 50%; }
+.landing { --cut: 50%; --tilt: 9%; position: fixed; inset: 0; z-index: 60; background: var(--noite); overflow: hidden; transition: --cut .42s cubic-bezier(.2, .8, .2, 1); }
+.landing:has(.half-a:hover, .half-a:focus-visible) { --cut: 64%; }
+.landing:has(.half-b:hover, .half-b:focus-visible) { --cut: 36%; }
+.landing.go-a { --cut: 125%; transition-duration: .36s; }
+.land-brand { position: absolute; z-index: 3; top: 22px; left: 0; right: 0; margin: 0; text-align: center; font-weight: 800; font-size: 20px; letter-spacing: -0.03em; pointer-events: none; opacity: .9; }
+.half { position: absolute; inset: 0; border: 0; padding: 0; margin: 0; cursor: pointer; text-align: left; color: var(--texto); transition: filter .3s, opacity .3s; }
+.half:focus-visible { outline: none; }
+.half-a { clip-path: polygon(0 0, calc(var(--cut) + var(--tilt)) 0, calc(var(--cut) - var(--tilt)) 100%, 0 100%); background: radial-gradient(120% 90% at 0% 50%, #50380f 0%, #1f1a12 55%, var(--noite) 100%); }
+.half-b { clip-path: polygon(calc(var(--cut) + var(--tilt)) 0, 100% 0, 100% 100%, calc(var(--cut) - var(--tilt)) 100%); background: radial-gradient(120% 90% at 100% 50%, #0f4f45 0%, #11201f 55%, var(--noite) 100%); text-align: right; }
+.landing:has(.half-b:hover, .half-b:focus-visible) .half-a, .landing:has(.half-a:hover, .half-a:focus-visible) .half-b { filter: brightness(.5) saturate(.6); }
+.half-in { position: absolute; top: 50%; display: grid; gap: 8px; width: min(32vw, 420px); transform: translateY(-50%); transition: transform .35s cubic-bezier(.2, .8, .2, 1); }
+.half-a .half-in { left: clamp(24px, 7vw, 120px); }
+.half-b .half-in { right: clamp(24px, 5vw, 100px); width: min(29vw, 420px); }
+.half-a:hover .half-in, .half-a:focus-visible .half-in { transform: translateY(-50%) scale(1.06); transform-origin: left center; }
+.half-b:hover .half-in, .half-b:focus-visible .half-in { transform: translateY(-50%) scale(1.06); transform-origin: right center; }
+.half-kicker { font-size: 13px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--sol); }
+.half-b .half-kicker { color: var(--lagoa); }
+.half-title { white-space: nowrap; font-size: clamp(30px, 4.4vw, 62px); line-height: 1; font-weight: 800; letter-spacing: -0.04em; }
+.half-text { color: var(--suave); font-size: 16px; }
+.half-go { margin-top: 6px; font-weight: 700; opacity: .0; transform: translateY(6px); transition: opacity .3s, transform .3s; }
+.half:hover .half-go, .half:focus-visible .half-go { opacity: 1; transform: none; }
+.land-edge { position: absolute; z-index: 2; inset: 0; pointer-events: none; background: linear-gradient(180deg, var(--sol), var(--lagoa));
+  clip-path: polygon(calc(var(--cut) + var(--tilt)) 0, calc(var(--cut) + var(--tilt) + .22%) 0, calc(var(--cut) - var(--tilt) + .22%) 100%, calc(var(--cut) - var(--tilt)) 100%); }
+.landing.go-a .land-edge { opacity: 0; }
+.back { margin: 0 0 18px; padding: 4px 0; border: 0; background: none; color: var(--suave); cursor: pointer; font-weight: 600; }
+.back:hover { color: var(--texto); }
+@media (max-width: 700px) {
+  /* celular em pé: as metades ficam uma em cima da outra, cortadas na diagonal */
+  .landing { --tilt: 7%; }
+  .landing:has(.half-a:hover, .half-a:focus-visible) { --cut: 58%; }
+  .landing:has(.half-b:hover, .half-b:focus-visible) { --cut: 42%; }
+  .half-a { clip-path: polygon(0 0, 100% 0, 100% calc(var(--cut) - var(--tilt)), 0 calc(var(--cut) + var(--tilt))); }
+  .half-b { clip-path: polygon(0 calc(var(--cut) + var(--tilt)), 100% calc(var(--cut) - var(--tilt)), 100% 100%, 0 100%); text-align: left; }
+  .land-edge { clip-path: polygon(0 calc(var(--cut) + var(--tilt)), 100% calc(var(--cut) - var(--tilt)), 100% calc(var(--cut) - var(--tilt) + .35%), 0 calc(var(--cut) + var(--tilt) + .35%)); }
+  .half-in { width: auto; left: 24px !important; right: 24px !important; transform: none; }
+  .half-a .half-in { top: 24%; }
+  .half-b .half-in { top: 76%; }
+  .half-a:hover .half-in, .half-a:focus-visible .half-in, .half-b:hover .half-in, .half-b:focus-visible .half-in { transform: none; }
+  .half-go { opacity: 1; transform: none; }
+  .half-text { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .landing, .half, .half-in, .half-go { transition: none !important; } }
+
+/* ---------- Contas ---------- */
+.landing.go-b { --cut: -25%; transition-duration: .36s; }
+.landing.go-b .land-edge { opacity: 0; }
+.acct-chip { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 14px; padding: 8px 12px; border-radius: 12px; background: var(--elevado); border: 1px solid var(--borda); font-size: 14px; }
+.acct-chip b { color: var(--lagoa); }
+.linkbtn { border: 0; background: none; color: var(--suave); cursor: pointer; font-weight: 600; text-decoration: underline; padding: 2px; }
+.linkbtn:hover { color: var(--texto); }
+#name[readonly] { opacity: .75; cursor: not-allowed; }
+.seg { display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: var(--elevado); margin: 4px 0 6px; }
+.seg-b { flex: 1; border: 0; border-radius: 9px; padding: 8px 6px; background: none; color: var(--suave); font-weight: 700; font-size: 13px; cursor: pointer; }
+.seg-b.on { background: var(--superficie); color: var(--texto); box-shadow: 0 1px 0 var(--borda); }
+/* marca de quem entrou sem conta */
+[data-guest]::after { content: 'convidado'; display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--borda); color: var(--suave); font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; vertical-align: middle; white-space: nowrap; }
+
+/* foto GIF da conta: parada quando calado, animada quando fala */
+.gifav { background-image: var(--still); }
+.speaking .gifav { background-image: var(--gif); }
+
+/* insígnias: emoji ao lado do nome */
+.bdg { display: inline-block; margin-left: 5px; font-size: 1.05em; line-height: 1; cursor: help; vertical-align: -1px; }
+.bdg:hover { transform: scale(1.25); }

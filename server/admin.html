@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Resenha · Administração</title>
+<style>
+  :root { color-scheme: dark; --bg:#14121f; --card:#1e1b2e; --line:#352f52; --txt:#f1eefc; --soft:#a49fbf; --sol:#ffb84d; --ok:#34d1a0; --bad:#ff6b81; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--txt); font: 15px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  header { display:flex; align-items:center; gap:14px; padding:14px 20px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:18px; margin:0; } header .sp { flex:1; }
+  main { max-width: 1000px; margin: 0 auto; padding: 20px; }
+  .card { background: var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:18px; }
+  h2 { font-size:16px; margin:0 0 12px; }
+  input, select, button { font: inherit; color: inherit; }
+  input, select { background:#14121f; border:1px solid var(--line); border-radius:9px; padding:8px 10px; }
+  button { background:#2a2640; border:1px solid var(--line); border-radius:9px; padding:7px 12px; cursor:pointer; font-weight:600; }
+  button:hover { border-color: var(--soft); }
+  button.pri { background: var(--sol); color:#241a05; border-color: var(--sol); }
+  button.dan { color: var(--bad); }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  table { width:100%; border-collapse: collapse; }
+  th, td { text-align:left; padding:9px 8px; border-top:1px solid var(--line); vertical-align: top; }
+  th { color: var(--soft); font-size:12px; text-transform:uppercase; letter-spacing:.05em; border-top:0; }
+  .chip { display:inline-flex; align-items:center; gap:4px; background:#14121f; border:1px solid var(--line); border-radius:999px; padding:2px 4px 2px 8px; margin:0 4px 4px 0; }
+  .chip button { border:0; background:none; padding:0 4px; color:var(--soft); }
+  .muted { color: var(--soft); } .tag { font-size:11px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); color:var(--soft); }
+  .tag.ban { color: var(--bad); border-color: var(--bad); } .tag.nop { color: var(--sol); border-color: var(--sol); }
+  #msg { min-height:1.4em; color: var(--bad); } #msg.ok { color: var(--ok); }
+  #login { max-width: 360px; margin: 12vh auto; }
+  .hide { display:none !important; }
+  .acts { display:flex; flex-wrap:wrap; gap:6px; }
+</style>
+</head>
+<body>
+<div id="login" class="card hide">
+  <h2>Administração da Resenha</h2>
+  <form id="fLogin" class="row" style="flex-direction:column;align-items:stretch">
+    <input id="pw" type="password" placeholder="Senha do painel" autocomplete="current-password">
+    <button class="pri">Entrar</button>
+    <div id="lmsg" class="muted"></div>
+  </form>
+</div>
+<div id="app" class="hide">
+  <header><h1>Resenha · Administração</h1><span class="sp"></span><span class="muted" id="count"></span><button id="bOut">Sair</button></header>
+  <main>
+    <div id="msg" role="status"></div>
+    <section class="card">
+      <h2>Insígnias</h2>
+      <form id="fBadge" class="row">
+        <input id="bEmoji" maxlength="8" size="4" placeholder="🏆" aria-label="Emoji">
+        <input id="bName" maxlength="24" placeholder="Nome (aparece ao passar o mouse)" size="30" aria-label="Nome da insígnia">
+        <button class="pri">Criar insígnia</button>
+      </form>
+      <div id="badges" style="margin-top:12px"></div>
+    </section>
+    <section class="card">
+      <h2>Pessoas</h2>
+      <div class="row" style="margin-bottom:10px"><input id="q" placeholder="Buscar por usuário ou nome" size="30"></div>
+      <div style="overflow-x:auto"><table><thead><tr><th>Quem</th><th>Insígnias</th><th>Ações</th></tr></thead><tbody id="rows"></tbody></table></div>
+    </section>
+  </main>
+</div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let ST = { users: [], badges: [] };
+  const ERR = { 'emoji-invalido': 'Use um emoji de verdade.', 'nome-invalido': 'Nome inválido.', 'insignia-existe': 'Já existe uma insígnia com esse nome.', 'senha-fraca': 'A senha precisa ter 8+ caracteres.', 'nao-existe': 'Não existe.', 'muitas-tentativas': 'Muitas tentativas. Espere uns minutos.', 'senha-errada': 'Senha errada.' };
+  const say = (t, ok) => { $('msg').textContent = t || ''; $('msg').className = ok ? 'ok' : ''; };
+  async function call(act, body) {
+    const r = await fetch('/api/' + act, { method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401 && j.err === 'login') { show(false); }
+    return { status: r.status, ...j };
+  }
+  function show(inside) { $('login').classList.toggle('hide', inside); $('app').classList.toggle('hide', !inside); if (!inside) $('pw').focus(); }
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+  async function act(name, body, okText) {
+    const r = await call(name, body);
+    if (r.err) { say(ERR[r.err] || 'Não deu certo.'); return false; }
+    if (r.users) { ST = r; draw(); }
+    say(okText || '', true); return true;
+  }
+  function draw() {
+    $('count').textContent = ST.users.length + ' conta(s)';
+    const bs = $('badges'); bs.textContent = '';
+    if (!ST.badges.length) bs.appendChild(el('span', 'muted', 'Nenhuma insígnia ainda. Crie a primeira acima.'));
+    for (const b of ST.badges) {
+      const c = el('span', 'chip'); c.appendChild(el('span', '', b.e + ' ' + b.n)); c.appendChild(el('span', 'muted', ' · ' + b.holders));
+      const x = el('button', 'dan', '✕'); x.title = 'Apagar insígnia (some de quem tem)'; x.onclick = () => { if (confirm('Apagar a insígnia "' + b.n + '"? Ela some de ' + b.holders + ' pessoa(s).')) act('insignia-apagar', { bid: b.id }, 'Insígnia apagada.'); };
+      c.appendChild(x); bs.appendChild(c);
+    }
+    const f = $('q').value.trim().toLowerCase(), tb = $('rows'); tb.textContent = '';
+    for (const u of ST.users.filter((u) => !f || u.user.includes(f) || u.name.toLowerCase().includes(f))) {
+      const tr = document.createElement('tr');
+      const who = el('td'); who.appendChild(el('strong', '', u.name)); who.appendChild(el('div', 'muted', '@' + u.user));
+      if (u.banned) who.appendChild(el('span', 'tag ban', 'banida')); if (!u.hasPass) who.appendChild(el('span', 'tag nop', 'sem senha ainda'));
+      const bd = el('td'); const have = new Set(u.badges);
+      for (const id of u.badges) { const b = ST.badges.find((x) => x.id === id); if (!b) continue; const c = el('span', 'chip', b.e + ' ' + b.n); const x = el('button', '', '✕'); x.title = 'Tirar'; x.onclick = () => act('tirar', { uid: u.id, bid: id }); c.appendChild(x); bd.appendChild(c); }
+      const free = ST.badges.filter((b) => !have.has(b.id));
+      if (free.length) { const sel = el('select'); sel.appendChild(el('option', '', '+ dar…')); sel.firstChild.value = ''; for (const b of free) { const o = el('option', '', b.e + ' ' + b.n); o.value = b.id; sel.appendChild(o); } sel.onchange = () => { if (sel.value) act('dar', { uid: u.id, bid: Number(sel.value) }, 'Insígnia entregue.'); }; bd.appendChild(sel); }
+      const ac = el('td'); const g = el('div', 'acts');
+      const bn = el('button', '', 'Renomear'); bn.onclick = () => { const n = prompt('Novo nome na sala:', u.name); if (n) act('nome', { uid: u.id, nome: n }, 'Nome trocado.'); };
+      const bp = el('button', '', 'Nova senha'); bp.onclick = () => { const n = prompt('Nova senha para @' + u.user + ' (8+ caracteres). Ela será derrubada de todos os aparelhos:'); if (n) act('senha', { uid: u.id, senha: n }, 'Senha trocada.'); };
+      const bb = el('button', u.banned ? '' : 'dan', u.banned ? 'Desbanir' : 'Banir'); bb.onclick = () => act('banir', { uid: u.id, on: !u.banned }, u.banned ? 'Conta liberada.' : 'Conta banida e derrubada.');
+      const bd2 = el('button', 'dan', 'Apagar'); bd2.onclick = () => { if (confirm('Apagar a conta @' + u.user + ' para sempre?')) act('apagar', { uid: u.id }, 'Conta apagada.'); };
+      g.append(bn, bp, bb, bd2); ac.appendChild(g);
+      tr.append(who, bd, ac); tb.appendChild(tr);
+    }
+  }
+  $('q').oninput = draw;
+  $('fBadge').onsubmit = async (e) => { e.preventDefault(); if (await act('insignia-criar', { emoji: $('bEmoji').value, nome: $('bName').value }, 'Insígnia criada.')) { $('bEmoji').value = ''; $('bName').value = ''; } };
+  $('fLogin').onsubmit = async (e) => { e.preventDefault(); const r = await call('entrar', { senha: $('pw').value }); if (r.ok) { $('pw').value = ''; load(); } else $('lmsg').textContent = ERR[r.err] || 'Não deu certo.'; };
+  $('bOut').onclick = async () => { await call('sair', {}); show(false); };
+  async function load() { const r = await call('estado'); if (r.users) { ST = r; show(true); draw(); } }
+  load();
+})();
+</script>
+</body>
+</html>
